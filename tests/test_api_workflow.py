@@ -3,6 +3,15 @@ from pathlib import Path
 from core.api import VaultApi
 
 
+def test_quick_search_shortcut(tmp_path: Path):
+    api = VaultApi(tmp_path)
+    assert api.get_status()["quick_search_shortcut"] == "K"
+    assert api.set_quick_search_shortcut("Shift+P")["ok"]
+    for invalid in ("F", "L", "N", "S", "C", "", "Shift+", "Ctrl+P", None):
+        assert not api.set_quick_search_shortcut(invalid)["ok"]
+    assert VaultApi(tmp_path).get_status()["quick_search_shortcut"] == "Shift+P"
+
+
 def test_full_api_lifecycle_and_master_password_rotation(tmp_path: Path):
     api = VaultApi(tmp_path)
     status = api.get_status()

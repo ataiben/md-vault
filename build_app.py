@@ -53,6 +53,13 @@ def main() -> int:
         icns_file = ui_dir / "assets" / "icon.icns"
         if icns_file.exists():
             cmd.extend(["--icon", str(icns_file)])
+        helper = project_root / "build" / "mdvault-auth"
+        helper.parent.mkdir(exist_ok=True)
+        subprocess.run([
+            "/usr/bin/xcrun", "swiftc", "-O", str(project_root / "core" / "Auth.swift"),
+            "-o", str(helper),
+        ], check=True)
+        cmd.extend(["--add-binary", f"{helper}:."])
         # Native macOS .app bundle
         cmd.extend(["--osx-bundle-identifier", "io.github.ataiben.mdvault"])
 

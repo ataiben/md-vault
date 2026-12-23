@@ -124,6 +124,15 @@ class CryptoEngine:
         except ValueError as exc:
             raise InvalidMasterPasswordError(str(exc)) from exc
 
+        return cls.unlock_with_key(key, verifier_token)
+
+    def device_key(self) -> bytes:
+        if self._key is None:
+            raise CryptoError("密码库当前处于锁定状态")
+        return self._key
+
+    @classmethod
+    def unlock_with_key(cls, key: bytes, verifier_token: str) -> "CryptoEngine":
         engine = cls(key)
         try:
             verified = engine.decrypt_token(verifier_token, aad=VERIFIER_AAD)

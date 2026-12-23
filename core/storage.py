@@ -72,6 +72,15 @@ class VaultStorage:
     def auto_check_updates(self) -> bool:
         return bool(self._read_prefs().get("auto_check_updates", True))
 
+    @property
+    def quick_search_shortcut(self) -> str:
+        return self._read_prefs().get("quick_search_shortcut", "K")
+
+    def set_quick_search_shortcut(self, shortcut: str) -> None:
+        self._write_prefs({"quick_search_shortcut": shortcut})
+        if self.quick_search_shortcut != shortcut:
+            raise OSError("无法保存快捷键，请检查 .vault_prefs.json 写入权限")
+
     def set_auto_check_updates(self, enabled: bool) -> None:
         self._write_prefs({"auto_check_updates": bool(enabled)})
 

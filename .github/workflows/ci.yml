@@ -31,5 +31,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install "cryptography>=42.0" "pydantic>=2.0" "PyYAML>=6.0" "watchfiles>=0.21" "pytest>=8.0"
 
+      - name: Compile macOS authentication helper
+        if: runner.os == 'macOS'
+        run: xcrun swiftc -O core/Auth.swift -o "$RUNNER_TEMP/mdvault-auth"
+
       - name: Run unit test suite
         run: pytest -v

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+from core import quick_unlock
 from core.crypto import (
     VERIFIER_AAD,
     VERIFIER_PLAINTEXT,
@@ -434,6 +435,7 @@ class VaultApi:
         with self._lock:
             exists = self._storage.exists()
             vault_name = "我的账号密码库"
+            doc = self._doc
             if self._doc is not None:
                 vault_name = self._doc.header.vault_name
             elif exists:
@@ -445,6 +447,8 @@ class VaultApi:
             return {
                 "ok": True,
                 "exists": exists,
+                "quick_unlock": quick_unlock.status(doc.header.salt if doc else ""),
+                "quick_search_shortcut": self._storage.quick_search_shortcut,
                 "is_unlocked": bool(self._crypto and self._crypto.is_unlocked),
                 "app_version": __version__,
                 "auto_check_updates": self._storage.auto_check_updates,
@@ -454,6 +458,22 @@ class VaultApi:
                 "vault_name": vault_name,
                 "external_changed": self._storage.external_changed,
             }
+
+    def set_quick_search_shortcut(self, shortcut: str) -> Dict[str, Any]:
+        # Ctrl / Command is implied on each platform.
+        if not isinstance(shortcut, str) or not re.fullmatch(r"(Shift[+])?[A-Z0-9]", shortcut):
+            return {"ok": False, "error": "请使用字母或数字组合键"}
+        if shortcut in {
+            "F", "N", "S", "L", "A", "C", "V", "X", "Z", "Y", "W", "Q", "R",
+            "Shift+V", "Shift+Z", "Shift+R", "Shift+W", "Shift+Q",
+        }:
+            return {"ok": False, "error": "该快捷键已保留，请换一个组合"}
+        with self._lock:
+            try:
+                self._storage.set_quick_search_shortcut(shortcut)
+            except OSError as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True}
 
     def set_auto_lock_prefs(
         self, auto_lock_minutes: int, lock_on_minimize: bool = False
@@ -556,24 +576,72 @@ class VaultApi:
             except CryptoError as exc:
                 return {"ok": False, "error": f"加密校验异常: {exc}"}
 
-            # Verify entries can decrypt cleanly & auto-seal any external plaintext edits
+            return self._finish_unlock(doc, engine)
+
+    def _finish_unlock(self, doc: VaultDocument, engine: CryptoEngine) -> Dict[str, Any]:
+        # Verify entries can decrypt cleanly & auto-seal any external plaintext edits
+        try:
+            was_sealed = seal_document_entries(doc, engine)
+            for entry in doc.entries:
+                decrypt_entry_for_view(entry, engine)
+        except CryptoIntegrityError as exc:
+            engine.lock()
+            return {"ok": False, "error": f"部分加密字段损坏或与当前主密码不匹配: {exc}"}
+
+        tags_seeded = self._ensure_saved_tags(doc)
+        if was_sealed or tags_seeded:
+            doc.header.updated_at = now_timestamp()
+            self._storage.write_markdown(dumps_vault(doc), force=True)
+
+        self._crypto = engine
+        self._doc = doc
+        self._base_doc = doc.model_copy(deep=True)
+        return self._serialize_unlocked_state(auto_sealed=was_sealed)
+
+    def unlock_with_device(self) -> Dict[str, Any]:
+        with self._lock:
+            if self._doc is not None:
+                return {"ok": False, "error": "密码库已解锁"}
             try:
-                was_sealed = seal_document_entries(doc, engine)
-                for entry in doc.entries:
-                    decrypt_entry_for_view(entry, engine)
-            except CryptoIntegrityError as exc:
-                engine.lock()
-                return {"ok": False, "error": f"部分加密字段损坏或与当前主密码不匹配: {exc}"}
+                raw = self._storage.read_markdown()
+                doc = loads_vault(raw)
+                if not doc.header.verifier or not doc.header.salt:
+                    return {"ok": False, "error": "请先使用主密码初始化密码库"}
+                engine = quick_unlock.unlock(doc.header)
+                if self._storage.read_markdown() != raw:
+                    engine.lock()
+                    return {"ok": False, "error": "验证期间密码库已变化，请重新解锁"}
+            except subprocess.TimeoutExpired:
+                return {"ok": False, "error": "系统验证超时，请输入主密码"}
+            except (OSError, ValueError, CryptoError) as exc:
+                return {"ok": False, "error": f"快捷解锁未完成，请使用主密码。{exc}"}
+            return self._finish_unlock(doc, engine)
 
-            tags_seeded = self._ensure_saved_tags(doc)
-            if was_sealed or tags_seeded:
-                doc.header.updated_at = now_timestamp()
-                self._storage.write_markdown(dumps_vault(doc), force=True)
-
-            self._crypto = engine
-            self._doc = doc
-            self._base_doc = doc.model_copy(deep=True)
-            return self._serialize_unlocked_state(auto_sealed=was_sealed)
+    def configure_quick_unlock(
+        self, enabled: bool, automatic: bool, master_password: str = ""
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if self._doc is None or self._crypto is None:
+                return {"ok": False, "error": "请先解锁密码库"}
+            header = self._doc.header
+            try:
+                if not enabled:
+                    quick_unlock.disable(header.salt)
+                elif quick_unlock.status(header.salt)["enabled"]:
+                    quick_unlock.set_automatic(header.salt, automatic)
+                else:
+                    verified = CryptoEngine.unlock_existing(
+                        master_password, header.salt, header.verifier, header.kdf_iterations
+                    )
+                    try:
+                        quick_unlock.enable(header, verified, automatic)
+                    finally:
+                        verified.lock()
+            except subprocess.TimeoutExpired:
+                return {"ok": False, "error": "系统验证超时"}
+            except (OSError, ValueError, CryptoError) as exc:
+                return {"ok": False, "error": f"快捷解锁设置失败。{exc}"}
+            return {"ok": True, "quick_unlock": quick_unlock.status(header.salt)}
 
     def lock_vault(self) -> Dict[str, Any]:
         """Lock vault and purge key and entries from memory."""
@@ -1242,13 +1310,20 @@ class VaultApi:
                 new_engine.lock()
                 return {"ok": False, "error": f"写入新加密库失败: {exc}"}
 
+            old_salt = self._doc.header.salt
             old_engine = self._crypto
             self._doc = next_doc
             self._base_doc = next_doc.model_copy(deep=True)
             self._crypto = new_engine
             old_engine.lock()
 
-            return self._serialize_unlocked_state(auto_sealed=was_sealed)
+            result = self._serialize_unlocked_state(auto_sealed=was_sealed)
+            if quick_unlock.status(old_salt)["enabled"]:
+                try:
+                    quick_unlock.disable(old_salt)
+                except (OSError, ValueError) as exc:
+                    result["warning"] = f"主密码已更改，但旧快照的快捷解锁凭据清理失败。{exc}"
+            return result
 
     def get_password_health_report(self, stale_days: int = 180) -> Dict[str, Any]:
         """Run offline password security health check entirely in Python without exposing passwords."""

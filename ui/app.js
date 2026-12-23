@@ -498,11 +498,13 @@
   async function refreshBootStatus() {
     try {
       const status = await api().get_status();
+      setQuickKey(status.quick_search_shortcut);
       if (status.app_version) state.appVersion = status.app_version;
       if (typeof status.auto_check_updates === "boolean") {
         state.autoCheckUpdates = status.auto_check_updates;
       }
       renderAuthStatus(status);
+      if (status.exists && status.quick_unlock?.automatic) await unlockWithDevice();
       renderUpdateIndicators();
       if (state.autoCheckUpdates && !state.startupUpdateChecked) {
         setTimeout(runSilentStartupUpdateCheck, 1200);
@@ -526,6 +528,10 @@
     state.vaultPath = status.vault_path || "";
     state.vaultName = status.vault_name || "我的账号密码库";
     $("auth-vault-path").textContent = state.vaultPath;
+    const device = status.quick_unlock;
+    $("btn-device-settings").classList.toggle("hidden", !device?.label);
+    $("btn-device-unlock").classList.toggle("hidden", !device?.enabled);
+    $("btn-device-unlock").textContent = device?.enabled ? `使用 ${device.label} 解锁` : "";
     renderUpdateIndicators();
     syncAutoLockLabel();
 
@@ -602,6 +608,154 @@
   }
 
   // ==================== FILTERING & RENDERING ====================
+  let quickKey = "K";
+
+  function shortcutLabel(key) {
+    return (isMac ? "⌘" : "Ctrl+") + key;
+  }
+
+  function setQuickKey(key) {
+    quickKey = key;
+    $("quick-key").textContent = shortcutLabel(key);
+    $("settings-quick-key").textContent = shortcutLabel(key);
+    $("btn-quick-search").title = "全库查找 " + shortcutLabel(key);
+  }
+
+  function shortcutFromEvent(ev) {
+    if (ev.isComposing || ev.altKey || !(isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey)) return null;
+    const match = /^(?:Key([A-Z])|Digit([0-9]))$/.exec(ev.code);
+    return match ? (ev.shiftKey ? "Shift+" : "") + (match[1] || match[2]) : null;
+  }
+
+  function configureQuickKey() {
+    closeSettingsPopover();
+    let pending = quickKey;
+    openModal({
+      title: "全库查找快捷键",
+      bodyHtml: `
+        <label for="quick-record">按下 ${isMac ? "⌘" : "Ctrl"} 和一个字母或数字，可加 Shift</label>
+        <input id="quick-record" type="text" readonly>
+        <div class="quick-hint" id="quick-feedback" role="status"></div>`,
+      footerButtons: [
+        { label: "恢复默认", onClick: () => record("K") },
+        { label: "取消", onClick: closeModal },
+        { label: "保存", className: "btn-primary", onClick: async () => {
+          if (!pending) return;
+          const key = pending;
+          const result = await api().set_quick_search_shortcut(key);
+          if (result.ok) {
+            setQuickKey(key);
+            if (input.isConnected) closeModal();
+          } else {
+            feedback.textContent = result.error;
+          }
+        } },
+      ],
+    });
+    const input = $("quick-record");
+    const feedback = $("quick-feedback");
+    function record(key) {
+      pending = key;
+      input.value = key ? shortcutLabel(key) : "";
+      feedback.textContent = key ? "" : "请按下有效的组合键";
+      input.focus();
+    }
+    input.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ["Tab", "Escape", "Control", "Meta", "Shift", "Alt"].includes(ev.key)) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      record(shortcutFromEvent(ev));
+    });
+    record(pending);
+  }
+
+  function searchText(entry) {
+    return [
+      entry.title, entry.category, entry.platform, entry.username, entry.phone,
+      entry.recovery_email, entry.url, entry.notes, ...(entry.tags || []),
+    ].join(" ").toLowerCase();
+  }
+
+  function openQuickSearch() {
+    checkIdleAutoLock();
+    if (!isWorkspaceUnlocked() || state.lockingInProgress || !$("modal-overlay").classList.contains("hidden")) return;
+    closeSettingsPopover();
+    openModal({
+      title: "全库查找",
+      wide: true,
+      bodyHtml: `
+        <input id="quick-query" type="text" autocomplete="off" spellcheck="false"
+          aria-label="全库查找" placeholder="输入标题、账号、分类、标签或备注，空格分隔关键词">
+        <div class="quick-hint"><span id="quick-count" aria-live="polite"></span> · ↑ ↓ 选择 · Enter 打开 · Esc 取消</div>
+        <div id="quick-results"></div>`,
+      footerButtons: [{ label: "取消", onClick: closeModal }],
+    });
+    const input = $("quick-query");
+    const list = $("quick-results");
+    let active = 0;
+
+    function choose(entry) {
+      if (state.mode === "edit" && !window.confirm("打开账号将放弃当前未保存的编辑，继续吗？")) return;
+      closeModal();
+      state.filterType = "all";
+      state.filterCategory = "";
+      state.filterTag = "";
+      clearSearch();
+      renderSidebar();
+      selectAccount(entry.id);
+      $("account-list").querySelector(".active").scrollIntoView({ block: "nearest" });
+    }
+
+    function render() {
+      const terms = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+      const matches = state.entries.filter((entry) => {
+        const text = searchText(entry);
+        return terms.every((term) => text.includes(term));
+      });
+      active = 0;
+      list.replaceChildren();
+      list.scrollTop = 0;
+      $("quick-count").textContent = matches.length ? `${matches.length} 条记录` : "没有匹配的账号";
+      matches.forEach((entry, index) => {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = index ? "account-card" : "account-card active";
+        row.innerHTML = `
+          <span class="card-avatar">${escapeHtml(pickAvatarLabel(entry))}</span>
+          <div class="card-main">
+            <div class="card-title">${escapeHtml(entry.title)}</div>
+            <div class="card-username">${escapeHtml([entry.username, entry.platform, entry.category].filter(Boolean).join(" · "))}</div>
+          </div>`;
+        row.addEventListener("click", () => choose(entry));
+        list.appendChild(row);
+      });
+    }
+
+    input.addEventListener("input", render);
+    input.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || !list.children.length) return;
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        list.children[active].click();
+      } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        list.children[active].classList.remove("active");
+        const count = list.children.length;
+        active = (active + (ev.key === "ArrowDown" ? 1 : -1) + count) % count;
+        list.children[active].classList.add("active");
+        list.children[active].scrollIntoView({ block: "nearest" });
+      }
+    });
+    render();
+    input.focus();
+  }
+
+  function clearSearch() {
+    state.searchQuery = "";
+    $("search-input").value = "";
+    $("btn-clear-search").classList.add("hidden");
+  }
+
   function getFilteredEntries() {
     const q = state.searchQuery.trim().toLowerCase();
     return state.entries.filter((entry) => {
@@ -609,23 +763,7 @@
       if (state.filterType === "category" && entry.category !== state.filterCategory) return false;
       if (state.filterTag && !(entry.tags || []).includes(state.filterTag)) return false;
 
-      if (q) {
-        const hay = [
-          entry.title,
-          entry.category,
-          entry.platform,
-          entry.username,
-          entry.phone,
-          entry.recovery_email,
-          entry.url,
-          entry.notes,
-          ...(entry.tags || []),
-        ]
-          .join(" ")
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
+      return !q || searchText(entry).includes(q);
     });
   }
 
@@ -756,6 +894,15 @@
     }
   }
 
+  function selectAccount(id) {
+    state.selectedId = id;
+    state.mode = "view";
+    state.revealedSecrets.clear();
+    stopTotpTimer();
+    renderAccountList();
+    renderRightPane();
+  }
+
   function renderAccountList() {
     const filtered = getFilteredEntries();
     let label = "全部账号";
@@ -804,12 +951,7 @@
           state.filterType = "all";
           renderSidebar();
         }
-        state.selectedId = entry.id;
-        state.mode = "view";
-        state.revealedSecrets.clear();
-        stopTotpTimer();
-        renderAccountList();
-        renderRightPane();
+        selectAccount(entry.id);
       });
       listEl.appendChild(card);
     });
@@ -1950,7 +2092,7 @@
               if (res.conflict) return openConflictModal(doRotate);
               if (!res.ok) return showToast(res.error || "修改失败", "error");
               closeModal();
-              showToast("主密码已更新，全库敏感数据已完成重加密！", "success");
+              showToast(res.warning || "主密码已更新，快捷解锁需重新开启", res.warning ? "error" : "success");
               applyUnlockedState(res, state.selectedId);
             };
             await doRotate("abort");
@@ -1965,6 +2107,73 @@
         updateStrengthMeter(mpwNewEl.value, "mpw-pwd-meter", "mpw-pwd-fill", "mpw-pwd-hint");
       });
     }
+  }
+
+  async function unlockWithDevice() {
+    const button = $("btn-device-unlock");
+    if (button.disabled) return;
+    const label = button.textContent;
+    button.disabled = $("btn-unlock-submit").disabled = $("unlock-password").disabled = true;
+    button.textContent = "正在等待系统验证…";
+    $("unlock-error").classList.add("hidden");
+    try {
+      const res = await api().unlock_with_device();
+      if (!res.ok) throw new Error(res.error);
+      $("unlock-password").value = "";
+      applyUnlockedState(res);
+    } catch (err) {
+      $("unlock-error").textContent = err.message;
+      $("unlock-error").classList.remove("hidden");
+    } finally {
+      button.disabled = $("btn-unlock-submit").disabled = $("unlock-password").disabled = false;
+      button.textContent = label;
+      if (!isWorkspaceUnlocked()) $("unlock-password").focus();
+    }
+  }
+
+  async function openDeviceSettings() {
+    closeSettingsPopover();
+    const { quick_unlock: device } = await api().get_status();
+    if (!isWorkspaceUnlocked()) return;
+    const save = async (enabled) => {
+      const field = $("device-password");
+      const password = field ? field.value : "";
+      if (enabled && field && !password) return showToast("请输入当前主密码", "error");
+      if (field) field.value = "";
+      const buttons = $("modal-footer").querySelectorAll("button");
+      buttons.forEach((b) => b.disabled = true);
+      try {
+        const result = await api().configure_quick_unlock(enabled, $("device-auto").checked, password);
+        if (!result.ok) return showToast(result.error, "error");
+        if ($("device-auto")) closeModal();
+        showToast(enabled ? "快捷解锁设置已保存" : "本机快捷解锁已关闭", "success");
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        buttons.forEach((b) => b.disabled = false);
+      }
+    };
+    openModal({
+      title: "快捷解锁 · " + device.label,
+      bodyHtml: `
+        <p class="device-hint">能通过此系统账号验证的人都能打开当前密码库。请仅在个人账号上开启。</p>
+        ${device.error ? '<p class="form-error">' + escapeHtml(device.error) + '</p>' : ""}
+        ${device.enabled ? "" : `
+          <div class="form-group">
+            <label for="device-password">验证当前主密码</label>
+            <input type="password" id="device-password" autocomplete="off" placeholder="输入主密码后完成一次系统验证" />
+          </div>`}
+        <label class="checkbox-row">
+          <input type="checkbox" id="device-auto" ${!device.enabled || device.automatic ? "checked" : ""} />
+          <span>启动时自动请求系统验证</span>
+        </label>
+        <p class="device-hint">锁定后可选择系统验证或主密码。改密后需重新开启。</p>`,
+      footerButtons: [
+        { label: "取消", className: "btn-ghost", onClick: closeModal },
+        ...(device.enabled ? [{ label: "关闭快捷解锁", className: "btn-ghost", onClick: () => save(false) }] : []),
+        { label: device.enabled ? "保存" : "开启快捷解锁", className: "btn-primary", onClick: () => save(true) },
+      ],
+    });
   }
 
   function openAutoLockModal() {
@@ -2481,6 +2690,9 @@
 
     $("auth-vault-path").addEventListener("click", () => api().reveal_vault_in_explorer());
 
+    $("btn-device-unlock").addEventListener("click", unlockWithDevice);
+    $("btn-device-settings").addEventListener("click", openDeviceSettings);
+
     // Unlock submit
     $("unlock-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
@@ -2490,6 +2702,7 @@
         $("unlock-error").classList.remove("hidden");
         return;
       }
+      $("btn-device-unlock").disabled = true;
       $("btn-unlock-submit").disabled = true;
       $("btn-unlock-submit").textContent = "正在验证并解密...";
       try {
@@ -2502,6 +2715,7 @@
           applyUnlockedState(res);
         }
       } finally {
+        $("btn-device-unlock").disabled = false;
         $("btn-unlock-submit").disabled = false;
         $("btn-unlock-submit").textContent = "解锁密码库";
       }
@@ -2662,6 +2876,9 @@
       renderWorkspace();
     });
 
+    $("btn-quick-search").addEventListener("click", openQuickSearch);
+    $("btn-quick-key").addEventListener("click", configureQuickKey);
+
     // Search Bar
     $("search-input").addEventListener("input", (ev) => {
       state.searchQuery = ev.target.value;
@@ -2670,9 +2887,7 @@
     });
 
     $("btn-clear-search").addEventListener("click", () => {
-      state.searchQuery = "";
-      $("search-input").value = "";
-      $("btn-clear-search").classList.add("hidden");
+      clearSearch();
       renderAccountList();
     });
 
@@ -2777,6 +2992,7 @@
 
     // Global Keyboard Shortcuts
     document.addEventListener("keydown", (ev) => {
+      if (ev.isComposing) return;
       const isAppVisible = !$("app-workspace").classList.contains("hidden");
       if (ev.key === "Escape") {
         if (!$("modal-overlay").classList.contains("hidden")) {
@@ -2789,6 +3005,16 @@
         }
       }
       if (!isAppVisible) return;
+      const shortcut = shortcutFromEvent(ev);
+      if (shortcut && shortcut === quickKey) {
+        ev.preventDefault();
+        openQuickSearch();
+        return;
+      }
+      if (($("quick-query") || $("quick-record")) && (ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() !== "l") {
+        if (["f", "n", "s"].includes(ev.key.toLowerCase())) ev.preventDefault();
+        return;
+      }
 
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "f") {
         ev.preventDefault();
