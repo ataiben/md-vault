@@ -6,6 +6,10 @@ from core.api import VaultApi
 def test_quick_search_shortcut(tmp_path: Path):
     api = VaultApi(tmp_path)
     assert api.get_status()["quick_search_shortcut"] == "K"
+    assert not api.get_status()["global_search_enabled"]
+    assert not api.set_quick_search_shortcut("P", "true")["ok"]
+    assert not api.set_quick_search_shortcut("P", True)["ok"]  # No desktop window
+    assert not api.get_status()["global_search_enabled"]
     assert api.set_quick_search_shortcut("Shift+P")["ok"]
     for invalid in ("F", "L", "N", "S", "C", "", "Shift+", "Ctrl+P", None):
         assert not api.set_quick_search_shortcut(invalid)["ok"]

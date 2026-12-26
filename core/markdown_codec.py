@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 from core.crypto import (
+    PRIVATE_VERIFIER,
     VERIFIER_AAD,
     VERIFIER_PLAINTEXT,
     CryptoEngine,
@@ -21,17 +22,60 @@ from core.models import (
     VaultHeader,
     generate_entry_id,
     now_timestamp,
+    validate_private_fields,
 )
-from core.totp import extract_totp_from_text, has_extra_recovery_beyond_totp
+from core.totp import extract_totp_from_text, recovery_codes, recovery_notes
 
 ID_COMMENT_RE = re.compile(r"^<!--\s*id:\s*([A-Za-z0-9_\-]+)\s*-->$")
 BULLET_KV_RE = re.compile(r"^-\s+\*\*(.+?)\*\*:\s*(.*)$")
 EMPTY_CAT_MARKER = "_暂无账号记录_"
 TOC_HEADING = "目录索引"
+PRIVATE_LABEL = "私密字段 · "
+QUOTED_NOTES = "#### 备注说明 <!-- md-vault:quote -->"
+
+
+MAIN_FIELDS = {
+    alias: field
+    for field, aliases in {
+        "platform": ("服务/平台", "平台", "服务"),
+        "tags": ("分区/标签", "标签", "地区", "分区"),
+        "favorite": ("收藏星标", "收藏", "星标"),
+        "username": ("登录账号", "账号", "用户名"),
+        "password": ("登录密码", "密码"),
+        "totp_secret": ("动态码密钥", "动态口令"),
+        "phone": ("绑定手机", "手机号", "手机"),
+        "recovery_email": ("辅助邮箱", "绑定邮箱", "恢复邮箱"),
+        "login_via": ("第三方登录",),
+        "expires_on": ("凭据到期日",),
+        "url": ("网址/入口", "网址", "链接", "URL"),
+        "password_changed_at": ("密码变更时间",),
+        "updated_at": ("更新日期", "更新时间"),
+    }.items()
+    for alias in aliases
+}
+
+
+def _main_field(label: str) -> Optional[str]:
+    return "totp_secret" if "TOTP" in label.upper() else MAIN_FIELDS.get(label)
+
+
+def validate_custom_fields(fields: object) -> Dict[str, str]:
+    if not isinstance(fields, dict):
+        raise ValueError("自定义字段必须是名称与内容的键值对")
+    for key, value in fields.items():
+        if (not isinstance(key, str) or not key or key != key.strip() or "**" in key
+                or _main_field(key) or key.startswith(PRIVATE_LABEL)):
+            raise ValueError("自定义字段名为空、无效或与内置字段重名")
+        if not isinstance(value, str) or any(c in key + value for c in "\r\n"):
+            raise ValueError("自定义字段名称和内容应为单行文本")
+    return fields
 
 
 def _strip_single_backticks(val: str) -> str:
     val = val.strip()
+    wrapped = re.fullmatch(r"(`{2,}) (.*) \1", val)
+    if wrapped:
+        return wrapped[2]
     if len(val) >= 2 and val.startswith("`") and val.endswith("`") and "`" not in val[1:-1]:
         return val[1:-1]
     return val
@@ -41,7 +85,8 @@ def _wrap_inline_code(val: str) -> str:
     if not val:
         return ""
     if "`" in val:
-        return f"`` {val} ``"
+        fence = "`" * (1 + max(map(len, re.findall(r"`+", val))))
+        return f"{fence} {val} {fence}"
     return f"`{val}`"
 
 
@@ -49,9 +94,9 @@ def _parse_tags(raw: str) -> List[str]:
     if not raw.strip():
         return []
     # Extract backticked items first if present, otherwise split by comma/Chinese comma
-    backticked = re.findall(r"`([^`]+)`", raw)
+    backticked = re.findall(r"(`+)(.*?)\1", raw)
     if backticked:
-        return [t.strip() for t in backticked if t.strip()]
+        return [t.strip() for _, t in backticked if t.strip()]
     parts = re.split(r"[,，、;；]+", raw)
     return [p.strip() for p in parts if p.strip()]
 
@@ -60,6 +105,15 @@ def _anchor_slug(category: str) -> str:
     # GitHub/Obsidian compatible anchor slug
     slug = re.sub(r"[^\w\u4e00-\u9fff\s\-]", "", category.strip().lower())
     return re.sub(r"\s+", "-", slug)
+
+
+def upgrade_private_header(doc: VaultDocument, crypto: CryptoEngine) -> bool:
+    """Only opt into format 3 when a private field is actually stored."""
+    if doc.header.vault_version >= 3 or not any(e.private_fields for e in doc.entries):
+        return False
+    doc.header.verifier = crypto.encrypt_value(PRIVATE_VERIFIER, aad=VERIFIER_AAD)
+    doc.header.vault_version = 3
+    return True
 
 
 def seal_document_entries(
@@ -103,6 +157,16 @@ def seal_document_entries(
             entry.two_fa_recovery = sealed
             modified = modified or changed
 
+        for name, value in entry.private_fields.items():
+            if value.startswith("ENC["):
+                if not is_v2_encrypted_token(value):
+                    raise CryptoError(f"条目 {entry.id} 的私密字段密文格式无效")
+            else:
+                entry.private_fields[name] = crypto.encrypt_value(
+                    value, aad=build_field_aad(entry.id, f"private:{name}")
+                )
+                modified = True
+
         qa_aad = build_field_aad(entry.id, "security_qa")
         for qa in entry.security_questions:
             if qa.answer:
@@ -133,7 +197,7 @@ def seal_document_entries(
         doc.header.vault_version = max(doc.header.vault_version, 2)
         modified = True
 
-    return modified
+    return upgrade_private_header(doc, crypto) or modified
 
 
 def decrypt_entry_for_view(entry: AccountEntry, crypto: CryptoEngine) -> AccountEntry:
@@ -150,6 +214,10 @@ def decrypt_entry_for_view(entry: AccountEntry, crypto: CryptoEngine) -> Account
         copy_entry.two_fa_recovery, aad=build_field_aad(eid, "two_fa_recovery")
     )
     qa_aad = build_field_aad(eid, "security_qa")
+    copy_entry.private_fields = {
+        name: crypto.decrypt_token(value, aad=build_field_aad(eid, f"private:{name}"))
+        for name, value in entry.private_fields.items()
+    }
     for qa in copy_entry.security_questions:
         qa.answer = crypto.decrypt_if_needed(qa.answer, aad=qa_aad)
     return copy_entry
@@ -167,19 +235,15 @@ def redact_entry_for_list(
     has_totp = raw_has_totp_field
     has_two_fa = raw_has_two_fa_field
 
+    code_status = []
     if crypto is not None and crypto.is_unlocked and raw_has_two_fa_field:
-        try:
-            two_fa_plain = crypto.decrypt_if_needed(
-                entry.two_fa_recovery, aad=build_field_aad(entry.id, "two_fa_recovery")
-            )
-            extracted = extract_totp_from_text(two_fa_plain)
-            if extracted:
-                has_totp = True
-                # Only show separate bottom 2FA recovery card if there are extra recovery lines
-                # or a separate dedicated totp_secret was also present
-                has_two_fa = raw_has_totp_field or has_extra_recovery_beyond_totp(two_fa_plain)
-        except Exception:
-            pass
+        two_fa_plain = crypto.decrypt_if_needed(
+            entry.two_fa_recovery, aad=build_field_aad(entry.id, "two_fa_recovery")
+        )
+        code_status = [used for used, _ in recovery_codes(two_fa_plain)]
+        seed = None if raw_has_totp_field else extract_totp_from_text(two_fa_plain)
+        has_totp = has_totp or bool(seed)
+        has_two_fa = bool(recovery_notes(two_fa_plain, seed))
 
     return {
         "id": entry.id,
@@ -193,6 +257,8 @@ def redact_entry_for_list(
         "has_password": bool(entry.password and entry.password.strip()),
         "phone": entry.phone,
         "recovery_email": entry.recovery_email,
+        "login_via": entry.login_via,
+        "expires_on": entry.expires_on,
         "url": entry.url,
         "security_questions": [
             {
@@ -206,8 +272,11 @@ def redact_entry_for_list(
         "has_totp": has_totp,
         "two_fa_recovery": "",
         "has_two_fa": has_two_fa,
+        "recovery_code_used": code_status,
         "notes": entry.notes,
         "custom_fields": dict(entry.custom_fields),
+        "private_field_names": list(entry.private_fields),
+        "password_changed_at": entry.password_changed_at,
         "updated_at": entry.updated_at,
     }
 
@@ -255,6 +324,10 @@ def encrypt_entry_for_storage(entry: AccountEntry, crypto: CryptoEngine) -> Acco
                     answer=crypto.encrypt_value(a_plain, aad=qa_aad) if a_plain else "",
                 )
             )
+    stored.private_fields = {
+        name: crypto.encrypt_value(value, aad=build_field_aad(eid, f"private:{name}"))
+        for name, value in entry.private_fields.items()
+    }
     stored.security_questions = new_qas
     return stored
 
@@ -339,17 +412,22 @@ def dumps_vault(doc: VaultDocument) -> str:
                     lines.append(f"- **登录账号**: {_wrap_inline_code(entry.username.strip())}")
                 if entry.password.strip():
                     lines.append(f"- **登录密码**: {_wrap_inline_code(entry.password.strip())}")
+                    if entry.password_changed_at:
+                        lines.append(f"- **密码变更时间**: {entry.password_changed_at}")
                 if entry.phone.strip():
                     lines.append(f"- **绑定手机**: {_wrap_inline_code(entry.phone.strip())}")
                 if entry.recovery_email.strip():
                     lines.append(
                         f"- **辅助邮箱**: {_wrap_inline_code(entry.recovery_email.strip())}"
                     )
+                if entry.login_via:
+                    lines.append(f"- **第三方登录**: {entry.login_via}")
+                if entry.expires_on:
+                    lines.append(f"- **凭据到期日**: {entry.expires_on}")
                 if entry.url.strip():
                     lines.append(f"- **网址/入口**: {entry.url.strip()}")
-                for c_key, c_val in entry.custom_fields.items():
-                    if c_key.strip() and str(c_val).strip():
-                        lines.append(f"- **{c_key.strip()}**: {str(c_val).strip()}")
+                for c_key, c_val in validate_custom_fields(entry.custom_fields).items():
+                    lines.append(f"- **{c_key}**: {c_val.strip()}")
                 lines.append(f"- **更新日期**: {entry.updated_at or now_timestamp()}")
                 lines.append("")
 
@@ -357,9 +435,14 @@ def dumps_vault(doc: VaultDocument) -> str:
                     bool(entry.security_questions)
                     or bool(entry.totp_secret.strip())
                     or bool(entry.two_fa_recovery.strip())
+                    or bool(entry.private_fields)
                 )
                 if has_security:
                     lines.append("#### 密保与恢复信息")
+                    for name, value in entry.private_fields.items():
+                        if not is_v2_encrypted_token(value):
+                            raise ValueError(f"条目 {entry.id} 含未加密的私密字段，已中止写入")
+                        lines.append(f"- **{PRIVATE_LABEL}{name}**: {_wrap_inline_code(value)}")
                     for q_idx, qa in enumerate(entry.security_questions, start=1):
                         q_text = qa.question.strip() or f"问题 {q_idx}"
                         a_text = _wrap_inline_code(qa.answer.strip()) if qa.answer.strip() else ""
@@ -375,8 +458,14 @@ def dumps_vault(doc: VaultDocument) -> str:
                     lines.append("")
 
                 if entry.notes.strip():
-                    lines.append("#### 备注说明")
-                    lines.extend(entry.notes.rstrip().splitlines())
+                    body = entry.notes.rstrip().split("\n")
+                    # Quote only notes that can be mistaken for vault headings or dividers.
+                    if any(re.match(r"^#{1,4} ", ln) or ln.strip() == "---" for ln in body):
+                        lines.append(QUOTED_NOTES)
+                        lines.extend("> " + ln for ln in body)
+                    else:
+                        lines.append("#### 备注说明")
+                        lines.extend(body)
                     lines.append("")
 
                 if ent_idx < len(cat_entries) - 1:
@@ -431,7 +520,7 @@ def loads_vault(markdown_text: str) -> VaultDocument:
     current_category: Optional[str] = None
     in_toc = False
     current_entry: Optional[AccountEntry] = None
-    current_sub: str = "main"  # "main" | "security" | "notes"
+    current_sub = "main"
     note_lines: List[str] = []
     seen_ids: set[str] = set()
 
@@ -447,9 +536,15 @@ def loads_vault(markdown_text: str) -> VaultDocument:
                 not note_lines[-1].strip() or note_lines[-1].strip() == "---"
             ):
                 note_lines.pop()
+            if current_sub == "quoted_notes":
+                note_lines = [ln.removeprefix("> ") for ln in note_lines]
             current_entry.notes = "\n".join(note_lines)
         if not current_entry.id or current_entry.id in seen_ids:
             current_entry.id = generate_entry_id()
+        # A handwritten replacement may still carry the previous password's date.
+        if not is_encrypted_token(current_entry.password):
+            current_entry.password_changed_at = None
+        validate_private_fields(current_entry.private_fields)
         seen_ids.add(current_entry.id)
         entries.append(current_entry)
         current_entry = None
@@ -470,7 +565,7 @@ def loads_vault(markdown_text: str) -> VaultDocument:
         if line.startswith("## ") and not line.startswith("### "):
             finalize_entry()
             h2_title = line[3:].strip()
-            if h2_title == TOC_HEADING:
+            if h2_title == TOC_HEADING and not in_toc and not categories:
                 in_toc = True
                 current_category = None
             else:
@@ -481,7 +576,11 @@ def loads_vault(markdown_text: str) -> VaultDocument:
             continue
 
         if in_toc:
-            continue
+            if not line.startswith("### "):
+                continue
+            # A handwritten vault can use the TOC title for an actual category.
+            current_category = TOC_HEADING
+            in_toc = False
 
         # Entry H3
         if line.startswith("### ") and not line.startswith("#### "):
@@ -512,6 +611,8 @@ def loads_vault(markdown_text: str) -> VaultDocument:
                 or "TOTP" in sub_title.upper()
             ):
                 current_sub = "security"
+            elif line == QUOTED_NOTES:
+                current_sub = "quoted_notes"
             elif "备注" in sub_title or "说明" in sub_title:
                 current_sub = "notes"
             else:
@@ -520,7 +621,7 @@ def loads_vault(markdown_text: str) -> VaultDocument:
             continue
 
         # Inside Notes subsection
-        if current_sub == "notes":
+        if current_sub in ("notes", "quoted_notes"):
             note_lines.append(line)
             continue
 
@@ -540,7 +641,12 @@ def loads_vault(markdown_text: str) -> VaultDocument:
             raw_val = kv_match.group(2).strip()
 
             if current_sub == "security":
-                if key.startswith("密保问题") or key.lower().startswith("question"):
+                if key.startswith(PRIVATE_LABEL):
+                    name = key[len(PRIVATE_LABEL):]
+                    if name in current_entry.private_fields:
+                        raise ValueError(f"条目 {current_entry.id} 的私密字段名重复")
+                    current_entry.private_fields[name] = _strip_single_backticks(raw_val)
+                elif key.startswith("密保问题") or key.lower().startswith("question"):
                     q_part = raw_val
                     a_part = ""
                     if " :: " in raw_val:
@@ -562,26 +668,17 @@ def loads_vault(markdown_text: str) -> VaultDocument:
                 else:
                     current_entry.custom_fields[key] = raw_val
             else:
-                if key in ("服务/平台", "平台", "服务"):
-                    current_entry.platform = _strip_single_backticks(raw_val)
-                elif key in ("分区/标签", "标签", "地区", "分区"):
+                attr = _main_field(key)
+                if attr == "tags":
                     current_entry.tags = _parse_tags(raw_val)
-                elif key in ("收藏星标", "收藏", "星标"):
+                elif attr == "favorite":
                     current_entry.favorite = raw_val.lower() in ("是", "true", "yes", "1", "⭐")
-                elif key in ("登录账号", "账号", "用户名"):
-                    current_entry.username = _strip_single_backticks(raw_val)
-                elif key in ("登录密码", "密码"):
-                    current_entry.password = _strip_single_backticks(raw_val)
-                elif "TOTP" in key.upper() or key in ("动态码密钥", "动态口令"):
-                    current_entry.totp_secret = _strip_single_backticks(raw_val)
-                elif key in ("绑定手机", "手机号", "手机"):
-                    current_entry.phone = _strip_single_backticks(raw_val)
-                elif key in ("辅助邮箱", "绑定邮箱", "恢复邮箱"):
-                    current_entry.recovery_email = _strip_single_backticks(raw_val)
-                elif key in ("网址/入口", "网址", "链接", "URL"):
-                    current_entry.url = _strip_single_backticks(raw_val)
-                elif key in ("更新日期", "更新时间"):
-                    current_entry.updated_at = _strip_single_backticks(raw_val)
+                elif attr == "login_via":
+                    current_entry.login_via = raw_val
+                elif attr == "password_changed_at":
+                    current_entry.password_changed_at = _strip_single_backticks(raw_val) or None
+                elif attr:
+                    setattr(current_entry, attr, _strip_single_backticks(raw_val))
                 else:
                     current_entry.custom_fields[key] = raw_val
 

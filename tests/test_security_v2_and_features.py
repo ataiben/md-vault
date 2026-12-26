@@ -492,11 +492,11 @@ def test_offline_password_health_audit_report(tmp_path: Path):
         }
     )
 
-    # Backdate one entry's updated_at on disk to > 200 days ago
+    # Only the credential age should trigger the alert, even after a recent edit.
     doc = loads_vault(vault_path.read_text(encoding="utf-8"))
     for ent in doc.entries:
         if ent.id == s_weak["saved_id"]:
-            ent.updated_at = "2024-01-15 09:00:00"
+            ent.password_changed_at = "2024-01-15 09:00:00"
     vault_path.write_text(dumps_vault(doc), encoding="utf-8")
     api.reload_from_disk()
 
@@ -511,6 +511,8 @@ def test_offline_password_health_audit_report(tmp_path: Path):
     assert summary["weak_count"] == 1
     assert summary["unprotected_2fa_count"] == 2  # 微博 & 知乎 lack TOTP/2FA
     assert summary["stale_count"] == 1
+    assert report["stale_entries"][0]["id"] == s_weak["saved_id"]
+    assert summary["unknown_password_age_count"] == 0
 
     # Ensure zero plaintext passwords leak in the health report payload
     report_dump = json.dumps(report, ensure_ascii=False)

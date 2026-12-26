@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "MD-Vault · 本站查找",
+  "description": "主动点击后，仅把当前 HTTPS 来源发送给本机 MD-Vault 客户端。账号和凭据留在桌面端。",
+  "version": "0.2.1",
+  "icons": {
+    "16": "icons/16.png",
+    "24": "icons/24.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "64": "icons/64.png",
+    "128": "icons/128.png"
+  },
+  "permissions": ["activeTab", "nativeMessaging"],
+  "action": {
+    "default_icon": {
+      "16": "icons/16.png",
+      "24": "icons/24.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png",
+      "64": "icons/64.png"
+    },
+    "default_title": "在 MD-Vault 中查找本站账号",
+    "default_popup": "popup.html"
+  },
+  "content_security_policy": {
+    "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; object-src 'none'"
+  }
+}

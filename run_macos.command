@@ -16,7 +16,7 @@ else
     exit 1
 fi
 
-if ! "$PYTHON_BIN" -c "import webview, cryptography, pydantic, yaml, watchfiles" >/dev/null 2>&1; then
+if ! "$PYTHON_BIN" -c "import webview, cryptography, pydantic, yaml, watchfiles, PIL, zxingcpp" >/dev/null 2>&1; then
     echo "检测到当前 Python 环境缺少运行依赖，正在为您创建虚拟环境或提示安装："
     echo "建议在终端执行："
     echo "  cd \"$SCRIPT_DIR\""

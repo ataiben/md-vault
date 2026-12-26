@@ -6,7 +6,7 @@ import hmac
 import re
 import struct
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 BASE32_CLEAN_RE = re.compile(r"[\s\-]+")
@@ -18,6 +18,33 @@ LABELED_TOTP_LINE_RE = re.compile(
 STRICT_BASE32_RE = re.compile(r"^[A-Za-z2-7]+=*$")
 
 
+RECOVERY_LINE = re.compile(r"^- \[([ xX])\] (\S.*)$")
+
+
+def recovery_codes(text: str) -> List[Tuple[bool, str]]:
+    """Only explicit checklist rows are single-use codes. Existing freeform text stays intact."""
+    return [
+        (m[1].lower() == "x", m[2])
+        for line in text.splitlines() if (m := RECOVERY_LINE.fullmatch(line.strip()))
+    ]
+
+
+def set_code_used(text: str, index: int, used: bool) -> str:
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        match = RECOVERY_LINE.fullmatch(line.strip())
+        if match:
+            if index == 0:
+                lines[i] = f"- [{'x' if used else ' '}] {match[2]}"
+                return "\n".join(lines)
+            index -= 1
+    raise ValueError("未找到这条恢复码")
+
+
+def recovery_text(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not RECOVERY_LINE.fullmatch(line.strip())).strip()
+
+
 def extract_totp_from_text(raw_text: str) -> Optional[str]:
     """
     Attempt to recognize a valid TOTP secret or otpauth:// URI from freeform 2FA text
@@ -25,7 +52,7 @@ def extract_totp_from_text(raw_text: str) -> Optional[str]:
     Returns the normalized TOTP config string if found, or None if the text looks like
     ordinary backup recovery codes.
     """
-    text = (raw_text or "").strip()
+    text = recovery_text(raw_text or "")
     if not text:
         return None
 
@@ -82,19 +109,19 @@ def extract_totp_from_text(raw_text: str) -> Optional[str]:
     return None
 
 
-def has_extra_recovery_beyond_totp(raw_text: str) -> bool:
-    """
-    Return True if raw_text contains non-TOTP backup recovery info (either no TOTP seed was found,
-    or multiple non-empty lines exist alongside the TOTP seed).
-    """
-    text = (raw_text or "").strip()
-    if not text:
-        return False
-    extracted = extract_totp_from_text(text)
-    if not extracted:
-        return True
-    non_empty_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    return len(non_empty_lines) > 1
+def recovery_notes(raw: str, seed: Optional[str]) -> str:
+    """Keep the other legacy information without including the active seed in a copy."""
+    text = recovery_text(raw)
+    if not seed:
+        return text
+    notes = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        label = LABELED_TOTP_LINE_RE.match(stripped)
+        if (label[1] if label else stripped).strip("`") == seed:
+            continue
+        notes.append(line.replace(seed, ""))
+    return "\n".join(notes).strip()
 
 
 def parse_totp_config(raw: str) -> Tuple[bytes, int, int, str]:

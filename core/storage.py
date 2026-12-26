@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 import re
-import shutil
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -15,6 +15,14 @@ from watchfiles import watch
 
 DEFAULT_AUTO_LOCK_MINUTES = 15
 BACKUP_STAMP_RE = re.compile(r"_(\d{8}_\d{6}(?:_\d{1,6})?)\.md$")
+
+
+def _snapshot_paths(directory: Path, stem: str) -> List[Path]:
+    # Match the entire suffix, so "work" never reads or prunes snapshots of "work_old".
+    return [
+        p for p in directory.iterdir()
+        if p.name.startswith(stem) and BACKUP_STAMP_RE.fullmatch(p.name[len(stem):]) and p.is_file()
+    ]
 
 
 class ExternalConflictError(Exception):
@@ -65,8 +73,18 @@ class VaultStorage:
             return Path(saved)
         return self._default_vault_path
 
-    def _save_vault_path_pref(self) -> None:
-        self._write_prefs({"vault_path": str(self._vault_path)})
+    @property
+    def recent_vaults(self) -> List[str]:
+        values = self._read_prefs().get("recent_vaults", [])
+        if not isinstance(values, list):
+            raise ValueError("最近密码库列表格式无效")
+        return [v for v in values if isinstance(v, str) and Path(v).is_absolute()
+                and Path(v).suffix.lower() == ".md" and Path(v) != self._vault_path][:5]
+
+    def forget_recent_vault(self, path: str) -> None:
+        self._write_prefs({"recent_vaults": [p for p in self.recent_vaults if p != path]})
+        if path in self.recent_vaults:
+            raise OSError("无法从最近列表移除此路径，请检查偏好文件的写入权限")
 
     @property
     def auto_check_updates(self) -> bool:
@@ -76,9 +94,13 @@ class VaultStorage:
     def quick_search_shortcut(self) -> str:
         return self._read_prefs().get("quick_search_shortcut", "K")
 
-    def set_quick_search_shortcut(self, shortcut: str) -> None:
-        self._write_prefs({"quick_search_shortcut": shortcut})
-        if self.quick_search_shortcut != shortcut:
+    @property
+    def global_search_enabled(self) -> bool:
+        return self._read_prefs().get("global_search_enabled") is True
+
+    def set_quick_search_shortcut(self, shortcut: str, global_enabled: bool) -> None:
+        self._write_prefs({"quick_search_shortcut": shortcut, "global_search_enabled": global_enabled})
+        if self.quick_search_shortcut != shortcut or self.global_search_enabled != global_enabled:
             raise OSError("无法保存快捷键，请检查 .vault_prefs.json 写入权限")
 
     def set_auto_check_updates(self, enabled: bool) -> None:
@@ -120,13 +142,19 @@ class VaultStorage:
         self._external_changed = False
 
     def set_vault_path(self, new_path: Path) -> None:
+        target = new_path.resolve()
+        revision = self._compute_file_hash(target)
+        recent = [Path(p) for p in self.recent_vaults if Path(p) != target]
+        if self._vault_path != target and self.exists():
+            recent.insert(0, self._vault_path)
+        updates = {"vault_path": str(target), "recent_vaults": [str(p) for p in recent[:5]]}
+        self._write_prefs(updates)
+        prefs = self._read_prefs()
+        if any(prefs.get(k) != v for k, v in updates.items()):
+            raise OSError("无法保存密码库路径，请检查偏好文件的写入权限")
         self.stop_watching()
-        self._vault_path = new_path.resolve()
-        self._external_changed = False
-        self._last_written_hash = (
-            self._compute_file_hash(self._vault_path) if self._vault_path.exists() else ""
-        )
-        self._save_vault_path_pref()
+        self._vault_path = target
+        self.accept_revision(revision)
         self.start_watching(self._on_external_change)
 
     def exists(self) -> bool:
@@ -136,28 +164,25 @@ class VaultStorage:
     def _compute_file_hash(path: Path) -> str:
         try:
             return hashlib.sha256(path.read_bytes()).hexdigest()
-        except Exception:
+        except FileNotFoundError:
             return ""
 
     def has_external_conflict(self) -> bool:
-        """Check synchronously if the on-disk .md file differs from our last read/write hash."""
-        if not self._vault_path.exists() or self._vault_path.stat().st_size == 0:
-            return False
-        if not self._last_written_hash:
-            return False
-        disk_hash = self._compute_file_hash(self._vault_path)
-        if disk_hash and disk_hash != self._last_written_hash:
-            self._external_changed = True
-            return True
-        return False
+        self._external_changed = self._compute_file_hash(self._vault_path) != self._last_written_hash
+        return self._external_changed
+
+    def read_snapshot(self) -> Tuple[str, str]:
+        """Read a candidate revision without accepting it on failed reload or cancelled merge."""
+        raw = self._vault_path.read_bytes()
+        return raw.decode("utf-8"), hashlib.sha256(raw).hexdigest()
+
+    def accept_revision(self, revision: str) -> None:
+        self._last_written_hash = revision
+        self._external_changed = False
 
     def read_markdown(self) -> str:
-        if not self._vault_path.exists():
-            raise FileNotFoundError(f"未找到密码库文件: {self._vault_path}")
-        raw_bytes = self._vault_path.read_bytes()
-        content = raw_bytes.decode("utf-8")
-        self._last_written_hash = hashlib.sha256(raw_bytes).hexdigest()
-        self._external_changed = False
+        content, revision = self.read_snapshot()
+        self.accept_revision(revision)
         return content
 
     @staticmethod
@@ -194,11 +219,7 @@ class VaultStorage:
         if not backup_dir.exists():
             return []
 
-        prefix = f"{stem}_"
-        candidates: List[Tuple[datetime, Path]] = []
-        for p in backup_dir.glob(f"{stem}_*.md"):
-            if p.is_file() and p.name.startswith(prefix):
-                candidates.append((cls._parse_backup_datetime(p), p))
+        candidates = [(cls._parse_backup_datetime(p), p) for p in _snapshot_paths(backup_dir, stem)]
 
         candidates.sort(key=lambda item: (item[0], item[1].name), reverse=True)
         keep_set: Set[Path] = set()
@@ -252,11 +273,7 @@ class VaultStorage:
         if not bdir.exists():
             return []
         stem = self._vault_path.stem
-        prefix = f"{stem}_"
-        items: List[Tuple[datetime, Path]] = []
-        for p in bdir.glob(f"{stem}_*.md"):
-            if p.is_file() and p.name.startswith(prefix):
-                items.append((self._parse_backup_datetime(p), p))
+        items = [(self._parse_backup_datetime(p), p) for p in _snapshot_paths(bdir, stem)]
 
         items.sort(key=lambda item: (item[0], item[1].name), reverse=True)
         result: List[Dict[str, Any]] = []
@@ -280,7 +297,7 @@ class VaultStorage:
         if not clean_name or Path(clean_name).name != clean_name or not clean_name.endswith(".md"):
             raise ValueError("无效的备份文件名")
         stem = self._vault_path.stem
-        if not clean_name.startswith(f"{stem}_"):
+        if not clean_name.startswith(stem) or not BACKUP_STAMP_RE.fullmatch(clean_name[len(stem):]):
             raise ValueError("备份文件与当前密码库不匹配")
         bdir = self.backup_dir.resolve()
         candidate = (bdir / clean_name).resolve()
@@ -293,6 +310,8 @@ class VaultStorage:
         content: str,
         *,
         force: bool = False,
+        expected_revision: Optional[str] = None,
+        sealed_backup: Optional[str] = None,
         keep_recent: int = 10,
         keep_hourly: int = 24,
         keep_daily: int = 30,
@@ -301,40 +320,44 @@ class VaultStorage:
         target = self._vault_path
         target.parent.mkdir(parents=True, exist_ok=True)
 
-        if not force and self.has_external_conflict():
-            raise ExternalConflictError(
-                "检测到本地 .md 文件已被外部修改，为防止覆盖外部改动已中止保存"
-            )
-
-        # Tiered snapshot backup before overwriting existing non-empty file
-        if target.exists() and target.stat().st_size > 0:
-            old_hash = self._compute_file_hash(target)
-            new_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
-            if old_hash != new_hash:
-                bdir = self.backup_dir
-                bdir.mkdir(parents=True, exist_ok=True)
-                stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-                backup_file = bdir / f"{target.stem}_{stamp}.md"
-                try:
-                    shutil.copy2(target, backup_file)
-                    self.prune_backups(
-                        bdir,
-                        target.stem,
-                        keep_recent=keep_recent,
-                        keep_hourly=keep_hourly,
-                        keep_daily=keep_daily,
-                        keep_weekly=keep_weekly,
-                    )
-                except Exception:
-                    pass
-
-        # Pre-record expected hash so file watcher ignores our own atomic save
-        encoded = content.encode("utf-8")
-        self._last_written_hash = hashlib.sha256(encoded).hexdigest()
-
-        tmp_path = target.parent / f".{target.name}.tmp"
+        expected = self._last_written_hash if expected_revision is None else expected_revision
+        # Back up the exact revision we checked, never a later edit reopened by path.
         try:
-            with open(tmp_path, "wb") as fp:
+            previous = target.read_bytes()
+            old_hash = hashlib.sha256(previous).hexdigest()
+        except FileNotFoundError:
+            previous = b""
+            old_hash = ""
+        if not force and old_hash != expected:
+            self._external_changed = True
+            raise ExternalConflictError("文件已在外部修改，为防止覆盖已中止保存")
+        encoded = content.encode("utf-8")
+        new_hash = hashlib.sha256(encoded).hexdigest()
+        if old_hash == new_hash:
+            self.accept_revision(new_hash)
+            return
+
+        if previous:
+            bdir = self.backup_dir
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            backup_file = bdir / f"{target.stem}_{stamp}.md"
+            try:
+                bdir.mkdir(parents=True, exist_ok=True)
+                with backup_file.open("xb") as snapshot:
+                    snapshot.write(previous if sealed_backup is None else sealed_backup.encode("utf-8"))
+                    snapshot.flush()
+                    os.fsync(snapshot.fileno())
+                self.prune_backups(
+                    bdir, target.stem, keep_recent=keep_recent, keep_hourly=keep_hourly,
+                    keep_daily=keep_daily, keep_weekly=keep_weekly,
+                )
+            except OSError as exc:
+                raise OSError(f"写入历史快照失败，已中止保存: {exc}") from exc
+
+        fp = tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.", delete=False)
+        tmp_path = Path(fp.name)
+        try:
+            with fp:
                 fp.write(encoded)
                 fp.flush()
                 os.fsync(fp.fileno())
@@ -342,6 +365,10 @@ class VaultStorage:
             last_err: Optional[Exception] = None
             for attempt in range(3):
                 try:
+                    # Recheck after backup creation and on every retry, even after an explicit overwrite.
+                    if self._compute_file_hash(target) != old_hash:
+                        self._external_changed = True
+                        raise ExternalConflictError("保存期间文件再次变化，请重新确认")
                     os.replace(tmp_path, target)
                     last_err = None
                     break
@@ -352,13 +379,9 @@ class VaultStorage:
             if last_err is not None:
                 raise last_err
         finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
+            tmp_path.unlink(missing_ok=True)
 
-        self._external_changed = False
+        self.accept_revision(new_hash)
 
     def start_watching(self, on_external_change: Optional[Callable[[], None]] = None) -> None:
         self._on_external_change = on_external_change
@@ -380,9 +403,9 @@ class VaultStorage:
                             p = Path(changed_path).resolve()
                         except Exception:
                             continue
-                        if p == target_resolved and p.exists():
+                        if p == target_resolved:
                             current_hash = self._compute_file_hash(p)
-                            if current_hash and current_hash != self._last_written_hash:
+                            if current_hash != self._last_written_hash:
                                 self._external_changed = True
                                 if self._on_external_change:
                                     try:

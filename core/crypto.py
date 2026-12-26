@@ -11,6 +11,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 VERIFIER_PLAINTEXT = "MD_VAULT_VERIFIER_OK_V1"
+# Released clients that cannot rotate private fields must reject these vaults.
+PRIVATE_VERIFIER = "MD_VAULT_VERIFIER_PRIVATE_FIELDS"
+VALID_VERIFIERS = (VERIFIER_PLAINTEXT, PRIVATE_VERIFIER)
 VERIFIER_AAD = b"mdvault:header:verifier"
 DEFAULT_ITERATIONS = 600_000
 ENC_PATTERN = re.compile(r"^ENC\[(v1|v2):([A-Za-z0-9_\-=]+):([A-Za-z0-9_\-=]+)\]$")
@@ -140,7 +143,7 @@ class CryptoEngine:
             engine.lock()
             raise InvalidMasterPasswordError("主密码不正确，请重新输入") from exc
 
-        if verified != VERIFIER_PLAINTEXT:
+        if verified not in VALID_VERIFIERS:
             engine.lock()
             raise InvalidMasterPasswordError("主密码校验未通过")
 

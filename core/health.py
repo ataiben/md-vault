@@ -174,7 +174,7 @@ def scan_plaintext_notes_risks(notes: str) -> List[str]:
     return risks
 
 
-def _parse_updated_at(raw: str) -> Optional[datetime]:
+def parse_password_date(raw: Optional[str]) -> Optional[datetime]:
     s = (raw or "").strip()
     if not s:
         return None
@@ -202,6 +202,7 @@ def audit_vault_health(
     weak_entries: List[Dict[str, Any]] = []
     missing_2fa_entries: List[Dict[str, Any]] = []
     stale_entries: List[Dict[str, Any]] = []
+    unknown_age = 0
 
     for ent in plain_entries:
         summary = {
@@ -237,11 +238,15 @@ def audit_vault_health(
             if not has_any_2fa:
                 missing_2fa_entries.append(summary)
 
-        dt = _parse_updated_at(ent.updated_at)
-        if dt is not None:
-            age_days = (ref_now - dt).days
-            if age_days >= stale_days:
-                stale_entries.append({**summary, "age_days": age_days})
+            # A favorite, tag, or note edit says nothing about the age of a password.
+            dt = parse_password_date(ent.password_changed_at)
+            if dt is None or dt > ref_now:
+                unknown_age += 1
+            elif (ref_now - dt).days >= stale_days:
+                stale_entries.append({
+                    **summary, "age_days": (ref_now - dt).days,
+                    "password_changed_at": ent.password_changed_at,
+                })
 
     reused_groups: List[Dict[str, Any]] = []
     reused_entry_count = 0
@@ -290,6 +295,7 @@ def audit_vault_health(
             "missing_2fa_count": len(missing_2fa_entries),
             "unprotected_2fa_count": len(missing_2fa_entries),
             "stale_count": len(stale_entries),
+            "unknown_password_age_count": unknown_age,
         },
         "reused_groups": reused_groups,
         "weak_entries": weak_entries,

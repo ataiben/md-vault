@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 import types
 from datetime import datetime, timedelta
@@ -117,14 +118,21 @@ def test_backup_list_restore_and_password_rotation_snapshot(tmp_path: Path):
     rot = api.change_master_password("OldPass#111", "NewPass#222")
     assert rot["ok"] is True
 
-    restored_old_key = api.restore_backup(one_entry_snap["filename"])
+    before = api._storage.vault_path.read_bytes()
+    needs_password = api.restore_backup(one_entry_snap["filename"])
+    assert not needs_password["ok"] and needs_password["requires_backup_password"]
+    assert not api.preview_backup(one_entry_snap["filename"], "wrong")["ok"]
+    assert api._storage.vault_path.read_bytes() == before
+    preview = api.preview_backup(one_entry_snap["filename"], "OldPass#111")
+    assert preview["ok"]
+    restored_old_key = api.restore_backup(one_entry_snap["filename"], preview_id=preview["preview_id"])
     assert restored_old_key["ok"] is True
-    assert restored_old_key["requires_unlock"] is True
-    assert restored_old_key["is_unlocked"] is False
+    assert restored_old_key["is_unlocked"] is True
 
-    # Unlocking with OldPass#111 now succeeds cleanly
-    assert api.unlock_vault("NewPass#222")["ok"] is False
-    reunlocked = api.unlock_vault("OldPass#111")
+    # Recovery verifies the historical password, but does not restore an obsolete key.
+    api.lock_vault()
+    assert api.unlock_vault("OldPass#111")["ok"] is False
+    reunlocked = api.unlock_vault("NewPass#222")
     assert reunlocked["ok"] is True
     restored_id = reunlocked["entries"][0]["id"]
     assert reunlocked["entries"][0]["password"] == ""
@@ -273,10 +281,41 @@ def test_auto_lock_prefs_and_minimize_window_hook(tmp_path: Path):
     api2._storage.stop_watching()
 
 
-def test_clipboard_privacy_formats_win32_and_macos(tmp_path: Path, monkeypatch):
+def test_sensitive_copy_stops_if_privacy_markers_fail(tmp_path: Path, monkeypatch):
+    api = VaultApi(tmp_path)
+    writes = []
+
+    class RejectingPasteboard:
+        def clearContents(self):
+            writes.clear()
+
+        def setString_forType_(self, text, label):
+            writes.append((text, label))
+            return False
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "AppKit", types.SimpleNamespace(
+        NSPasteboard=types.SimpleNamespace(generalPasteboard=RejectingPasteboard),
+        NSPasteboardTypeString="public.utf8-plain-text",
+    ))
+    result = api.copy_to_clipboard("sample", sensitive=True)
+    assert not result["ok"] and "ConcealedType" in result["error"]
+    assert writes == [("", "org.nspasteboard.ConcealedType")]
+
+    def reject_write(value, sensitive):
+        raise RuntimeError("clipboard busy")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(VaultApi, "_win32_set_clipboard", staticmethod(reject_write))
+    result = api.copy_to_clipboard("sample", sensitive=True)
+    assert not result["ok"] and "clipboard busy" in result["error"]
+    api._storage.stop_watching()
+
+
+def test_clipboard_privacy_formats_macos(tmp_path: Path, monkeypatch):
     api = VaultApi(tmp_path)
 
-    # 1. Test macOS NSPasteboard concealed & transient markers when sensitive=True
+    # Capture the order in which the macOS pasteboard receives privacy markers and text.
     monkeypatch.setattr(sys, "platform", "darwin")
     pb_records = []
 
@@ -298,43 +337,37 @@ def test_clipboard_privacy_formats_win32_and_macos(tmp_path: Path, monkeypatch):
     assert "public.utf8-plain-text" in types_written
     assert "org.nspasteboard.ConcealedType" in types_written
     assert "org.nspasteboard.TransientType" in types_written
-
-    # 2. Test Windows clipboard privacy format registration on Win32
-    monkeypatch.undo()
-    if sys.platform == "win32":
-        import ctypes
-
-        user32 = ctypes.windll.user32
-        user32.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
-        user32.RegisterClipboardFormatW.restype = ctypes.c_uint
-        user32.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
-        user32.IsClipboardFormatAvailable.restype = ctypes.c_int
-
-        fmt_exclude = user32.RegisterClipboardFormatW(
-            "ExcludeClipboardContentFromMonitorProcessing"
-        )
-        fmt_history = user32.RegisterClipboardFormatW("CanIncludeInClipboardHistory")
-        fmt_cloud = user32.RegisterClipboardFormatW("CanUploadToCloudClipboard")
-
-        try:
-            # Sensitive copy -> all 3 privacy formats must be present on live OS clipboard
-            VaultApi._win32_set_clipboard("WinSecret#99", sensitive=True)
-            assert api._get_clipboard_text() == "WinSecret#99"
-            assert bool(user32.IsClipboardFormatAvailable(fmt_exclude)) is True
-            assert bool(user32.IsClipboardFormatAvailable(fmt_history)) is True
-            assert bool(user32.IsClipboardFormatAvailable(fmt_cloud)) is True
-
-            # Non-sensitive copy -> privacy formats should NOT be attached
-            VaultApi._win32_set_clipboard("PublicUsername", sensitive=False)
-            assert api._get_clipboard_text() == "PublicUsername"
-            assert bool(user32.IsClipboardFormatAvailable(fmt_exclude)) is False
-            assert bool(user32.IsClipboardFormatAvailable(fmt_history)) is False
-            assert bool(user32.IsClipboardFormatAvailable(fmt_cloud)) is False
-
-            # Clean up clipboard after test
-            VaultApi._win32_set_clipboard("", sensitive=True)
-        except RuntimeError:
-            # Headless CI session without interactive desktop clipboard access
-            pass
-
+    assert types_written[-1] == "public.utf8-plain-text"
     api._storage.stop_watching()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or os.getenv("MD_VAULT_LIVE_CLIPBOARD") != "1",
+    reason="This test overwrites the Windows clipboard. Set MD_VAULT_LIVE_CLIPBOARD=1 on a disposable desktop.",
+)
+def test_live_windows_clipboard_privacy_formats(tmp_path: Path):
+    import ctypes
+
+    api = VaultApi(tmp_path)
+    user32 = ctypes.windll.user32
+    user32.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
+    user32.RegisterClipboardFormatW.restype = ctypes.c_uint
+    user32.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
+    user32.IsClipboardFormatAvailable.restype = ctypes.c_int
+    formats = [
+        user32.RegisterClipboardFormatW(name) for name in (
+            "ExcludeClipboardContentFromMonitorProcessing",
+            "CanIncludeInClipboardHistory",
+            "CanUploadToCloudClipboard",
+        )
+    ]
+    try:
+        assert all(formats)
+        for text, sensitive in (("WinSecret#99", True), ("PublicUsername", False)):
+            VaultApi._win32_set_clipboard(text, sensitive=sensitive)
+            assert api._get_clipboard_text() == text
+            for fmt in formats:
+                assert bool(user32.IsClipboardFormatAvailable(fmt)) is sensitive
+        VaultApi._win32_set_clipboard("", sensitive=True)
+    finally:
+        api._storage.stop_watching()

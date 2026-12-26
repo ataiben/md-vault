@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>MD-Vault · 本站查找</title>
+    <link rel="stylesheet" href="popup.css">
+    <script defer src="popup.js"></script>
+  </head>
+  <body>
+    <header>
+      <img src="icons/64.png" width="30" height="30" alt="">
+      <strong>MD-Vault</strong><span>本站查找</span>
+    </header>
+    <main>
+      <div id="origin" dir="ltr">正在读取当前站点…</div>
+      <p id="hint">只发送上方站点。请在桌面端选择账号并复制，扩展不会自动填表。</p>
+      <button id="lookup" type="button" disabled>在桌面端查找账号</button>
+    </main>
+    <div class="tools">
+      <button id="test" type="button" title="不发送当前网址">测试连接</button>
+      <button id="copy-id" type="button">复制扩展 ID</button>
+    </div>
+    <p id="status" role="status"></p>
+    <details>
+      <summary>首次配对与使用</summary>
+      <p>点击「复制扩展 ID」，到 MD-Vault 的「设置 → 浏览器助手」选择当前浏览器，粘贴并配对。</p>
+      <code id="extension" dir="ltr"></code>
+      <p>关闭设置，保持客户端解锁。在 HTTPS 登录页打开扩展，查找登录网址与本站匹配的账号。</p>
+    </details>
+  </body>
+</html>

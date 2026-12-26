@@ -5,6 +5,13 @@ import sys
 from pathlib import Path
 from typing import Any, Tuple
 
+# Chromium starts a fresh process for Native Messaging. It must not open a vault or a window.
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1].startswith("chrome-extension://"):
+    from core.browser_bridge import native_main
+
+    native_main(sys.argv[1])
+    raise SystemExit(0)
+
 import webview
 
 from core.api import VaultApi
@@ -173,14 +180,19 @@ def main() -> None:
     )
     vault_api._bind_window(window)
     _apply_windows_app_icon(window, ico_path)
+    if getattr(sys, "frozen", False) and sys.platform in ("win32", "darwin"):
+        vault_api._start_browser_link(resource_root / "browser_extension")
 
     # Use Edge WebView2 on Windows; native WebKit (Cocoa) on macOS; auto-detect elsewhere
-    if sys.platform == "win32":
-        webview.start(gui="edgechromium", debug=False)
-    elif sys.platform == "darwin":
-        webview.start(debug=False)
-    else:
-        webview.start(icon=str(png_icon_path) if png_icon_path.exists() else None, debug=False)
+    try:
+        if sys.platform == "win32":
+            webview.start(gui="edgechromium", debug=False)
+        elif sys.platform == "darwin":
+            webview.start(debug=False)
+        else:
+            webview.start(icon=str(png_icon_path) if png_icon_path.exists() else None, debug=False)
+    finally:
+        vault_api._shutdown()
 
 
 if __name__ == "__main__":

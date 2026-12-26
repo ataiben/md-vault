@@ -22,7 +22,7 @@
           <h1 class="auth-title">MD-Vault</h1>
           <p class="auth-subtitle">本地单文件 Markdown 加密账号管家</p>
         </div>
-        <button type="button" class="version-pill" id="btn-auth-update" title="点击检查软件更新">v0.2.0</button>
+        <button type="button" class="version-pill" id="btn-auth-update" title="点击检查软件更新">…</button>
       </div>
 
       <!-- Current .md File Path Bar -->
@@ -148,11 +148,18 @@
                 <span class="nav-label">⭐ 星标常用</span>
                 <span class="nav-count" id="count-fav">0</span>
               </li>
+              <li class="nav-item" data-filter-type="expiry" title="已到期和未来 30 天内到期的凭据">
+                <span class="nav-label">📅 到期提醒</span>
+                <span class="nav-count" id="count-expiry">0</span>
+              </li>
               <li class="nav-item" data-filter-type="health">
                 <span class="nav-label">🛡 安全体检</span>
                 <span class="nav-count hidden" id="count-health">0</span>
               </li>
             </ul>
+            <button type="button" class="nav-item" id="btn-bindings">
+              <span>🔗 换绑检查</span><span aria-hidden="true">›</span>
+            </button>
           </div>
 
           <div class="nav-section">
@@ -195,6 +202,11 @@
               <span class="settings-item-label">查找快捷键</span>
               <span class="settings-item-meta" id="settings-quick-key"></span>
             </button>
+            <button type="button" class="settings-menu-item" id="btn-browser-settings">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>
+              <span class="settings-item-label">浏览器助手</span>
+              <span class="settings-item-meta">本站查找</span>
+            </button>
             <button type="button" class="settings-menu-item hidden" id="btn-device-settings">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3m0 8v3a2 2 0 0 1-2 2h-3m-8 0H5a2 2 0 0 1-2-2v-3M8 9v1m8-1v1m-8 5q4 4 8 0"/></svg>
               <span class="settings-item-label">快捷解锁</span>
@@ -217,7 +229,11 @@
             <button type="button" class="settings-menu-item" id="btn-check-update">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
               <span class="settings-item-label">检查更新</span>
-              <span class="settings-item-badge" id="topbar-update-label">v0.2.1</span>
+              <span class="settings-item-badge" id="topbar-update-label">…</span>
+            </button>
+            <button type="button" class="settings-menu-item hidden" id="btn-quit-app">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></svg>
+              <span class="settings-item-label">退出 MD-Vault</span>
             </button>
           </div>
 
@@ -226,7 +242,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
               <span>设置</span>
             </span>
-            <span class="sidebar-version-tag" id="sidebar-version-badge">v0.2.1</span>
+            <span class="sidebar-version-tag" id="sidebar-version-badge">…</span>
           </button>
         </div>
       </aside>
@@ -247,6 +263,7 @@
           <div class="list-meta-bar">
             <span id="list-filter-label">全部账号</span>
             <span id="list-result-count">0 条记录</span>
+            <button type="button" class="link-btn" id="btn-batch">批量整理</button>
           </div>
         </div>
 
@@ -311,7 +328,7 @@
 
             <div class="form-section-divider">核心登录凭据</div>
 
-            <div class="form-grid-2">
+            <div class="form-grid-2 login-grid">
               <div class="form-group">
                 <label for="field-username">登录账号 / 邮箱 / ID（明文可读）</label>
                 <input type="text" id="field-username" placeholder="如：example@gmail.com" autocomplete="off" />
@@ -351,12 +368,24 @@
               </div>
               <div class="form-group">
                 <label for="field-url">登录网址 / 入口</label>
-                <input type="text" id="field-url" placeholder="https://..." />
+                <input type="text" id="field-url" placeholder="https://… 用于浏览器本站查找" />
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-group">
+                <label for="field-login-via">第三方登录（明文）</label>
+                <input type="text" id="field-login-via" list="login-options" autocomplete="off" placeholder="Google · 邮箱，或其他平台" />
+                <datalist id="login-options"></datalist>
+              </div>
+              <div class="form-group">
+                <label for="field-expires">到期日（提前 30 天提醒）</label>
+                <input type="date" id="field-expires" max="9999-12-31" />
               </div>
             </div>
 
             <div class="form-section-divider">
-              <span>密保问答与双重认证 2FA（答案与密钥落盘自动加密）</span>
+              <span>密保问答与双重认证</span>
               <div class="divider-actions">
                 <button type="button" class="link-btn" id="btn-fill-apple-qa">填入常用密保三问模板</button>
                 <span class="dot-sep">·</span>
@@ -367,9 +396,33 @@
             <div id="qa-rows-container" class="qa-rows-container"></div>
 
             <div class="form-group">
-              <label for="field-2fa">⏱ 2FA 动态码密钥 / 备用恢复码（加密存储 · 填入 Base32 密钥或 otpauth:// 自动实时生成 6 位验证码）</label>
-              <textarea id="field-2fa" rows="2" placeholder="填入平台 2FA 密钥种子（如 JBSWY3DPEHPK3PXP 或 otpauth://... 链接，详情页将实时展示 6 位动态口令），或填写一次性备用恢复码"></textarea>
+              <label for="field-2fa">动态码密钥与恢复信息（加密保存）</label>
+              <textarea id="field-2fa" rows="3" autocomplete="off" spellcheck="false" placeholder="输入 Base32 密钥、otpauth:// 链接，或直接粘贴二维码截图"></textarea>
+              <div class="divider-actions">
+                <button type="button" class="link-btn" id="btn-totp-qr">从图片识别二维码</button>
+                <span class="dot-sep">·</span>
+                <button type="button" class="link-btn" id="btn-recovery-codes">+ 添加恢复码</button>
+              </div>
               <div id="totp-editor-preview" class="pwd-meter-hint hidden"></div>
+            </div>
+
+            <div class="form-section-divider">
+              <span>私密字段</span>
+              <select id="private-template" aria-label="应用凭据模板">
+                <option value="">选用凭据模板</option>
+                <option value="api">API 凭据</option>
+                <option value="server">服务器登录</option>
+                <option value="database">数据库连接</option>
+                <option value="license">软件授权</option>
+              </select>
+              <button type="button" class="link-btn" id="btn-add-private">+ 添加加密字段</button>
+            </div>
+            <p class="quick-hint">名称在 Markdown 中可见，内容加密保存。模板只补充缺少的字段，未填的模板项会跳过。</p>
+            <p class="quick-hint" id="private-upgrade">首次保存私密内容会升级此库，v0.4.0 及更早版本无法再解锁。请先升级其他设备。</p>
+            <div id="private-rows" class="qa-rows-container"></div>
+            <div class="form-group">
+              <label for="field-private-notes">私密备注（加密保存）</label>
+              <textarea id="field-private-notes" rows="2" autocomplete="off" spellcheck="false" placeholder="仅在本客户端解锁后查看的内容"></textarea>
             </div>
 
             <div class="form-group">

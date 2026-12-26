@@ -3,3 +3,5 @@ cryptography>=42.0
 pydantic>=2.0
 PyYAML>=6.0
 watchfiles>=0.21
+Pillow>=11.3
+zxing-cpp>=2.3

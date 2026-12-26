@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import csv
 import json
 import os
 import re
@@ -11,9 +13,16 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
+from uuid import uuid4
 
-from core import quick_unlock
+import yaml
+
+from core import global_search, quick_unlock
+from core.browser_bridge import local_root
+from core.browser_settings import BrowserLink
 from core.crypto import (
+    PRIVATE_VERIFIER,
+    VALID_VERIFIERS,
     VERIFIER_AAD,
     VERIFIER_PLAINTEXT,
     CryptoEngine,
@@ -29,6 +38,7 @@ from core.health import (
     scan_plaintext_notes_risks,
     validate_master_password_policy,
 )
+from core.history import BackupPreview, FIELD_LABELS, changed_fields
 from core.importer import (
     decode_csv_bytes,
     export_entries_to_csv,
@@ -41,7 +51,9 @@ from core.markdown_codec import (
     loads_vault,
     redact_entry_for_list,
     seal_document_entries,
+    upgrade_private_header,
 )
+from core.merge import ConflictMode, FieldConflict, merge_entries
 from core.models import (
     AccountEntry,
     SecurityQA,
@@ -49,10 +61,16 @@ from core.models import (
     VaultHeader,
     generate_entry_id,
     now_timestamp,
+    validate_expiry_date,
+    validate_private_fields,
 )
 from core.password_gen import generate_password
 from core.storage import ExternalConflictError, VaultStorage
-from core.totp import extract_totp_from_text, generate_totp_token, parse_totp_config
+from core.qr import decode_totp_image
+from core.totp import (
+    extract_totp_from_text, generate_totp_token, parse_totp_config, recovery_codes, recovery_notes,
+    set_code_used,
+)
 from core.updater import apply_update_and_prepare_restart, check_for_updates
 from core.version import __version__
 
@@ -137,6 +155,10 @@ class VaultApi:
         self._doc: Optional[VaultDocument] = None
         self._base_doc: Optional[VaultDocument] = None
         self._window: Any = None
+        self._global_search = None
+        self._browser_link: Optional[BrowserLink] = None
+        self._backup_preview: Optional[BackupPreview] = None
+        self._csv_preview = None
         self._clipboard_timer: Optional[threading.Timer] = None
         self._latest_update_info: Optional[Dict[str, Any]] = None
         self._lock = threading.RLock()
@@ -145,29 +167,76 @@ class VaultApi:
 
     def _bind_window(self, window: Any) -> None:
         self._window = window
+        window.events.minimized += self._on_background
 
-        def _on_minimized() -> None:
-            with self._lock:
-                should_lock = bool(
-                    self._storage.lock_on_minimize
-                    and self._crypto is not None
-                    and self._crypto.is_unlocked
-                )
-                if not should_lock:
-                    return
+    def _on_background(self, force_lock: bool = False) -> None:
+        """Run off the GUI thread so WebView can process the resulting JS notification."""
+        with self._lock:
+            should_lock = self._doc is not None and (force_lock or self._storage.lock_on_minimize)
+            if should_lock:
                 self.lock_vault()
-            if self._window is not None:
-                try:
-                    self._window.evaluate_js(
-                        "window.onBackendAutoLocked && window.onBackendAutoLocked('窗口已最小化，密码库已自动锁定');"
-                    )
-                except Exception:
-                    pass
+        if should_lock:
+            self._window.evaluate_js(
+                "window.onBackendAutoLocked('密码库已锁定'); void 0"
+            )
+        else:
+            self._window.evaluate_js("window.onWindowHidden(); void 0")
 
-        try:
-            window.events.minimized += _on_minimized
-        except Exception:
-            pass
+    def quit_app(self) -> None:
+        """Detach the close-to-tray handler before an explicit quit or updater restart."""
+        with self._lock:
+            if self._global_search:
+                self._global_search.close()
+                self._global_search = None
+        self._window.destroy()
+    def _start_browser_link(self, resources: Path) -> None:
+        self._browser_link = BrowserLink(local_root(), Path(sys.executable), resources, self._open_site_search)
+
+    def _open_site_search(self, origin: str) -> bool:
+        with self._lock:
+            if self._doc is None or self._crypto is None or not self._crypto.is_unlocked:
+                return False
+            if not self._window.evaluate_js(f"window.onBrowserSearch({json.dumps(origin)})"):
+                return False
+            self._window.restore()
+            self._window.show()
+            return True
+
+    def browser_settings(self) -> Dict[str, Any]:
+        link = self._browser_link
+        return {
+            "available": link is not None, "pairs": link.pairs if link else {},
+            "errors": link.errors if link else {},
+        }
+
+    def set_browser_pairing(self, browser: str, extension_id: str) -> Dict[str, Any]:
+        with self._lock:
+            if self._doc is None or self._browser_link is None:
+                return {"ok": False, "error": "请在打包版客户端解锁后操作"}
+            if not isinstance(extension_id, str):
+                return {"ok": False, "error": "无效的扩展 ID"}
+            try:
+                self._browser_link.update(browser, extension_id)
+                return {"ok": True, **self.browser_settings()}
+            except (OSError, ValueError) as exc:
+                return {"ok": False, "error": f"更新浏览器配对失败: {exc}"}
+
+    def prepare_browser_extension(self, open_folder: bool) -> Dict[str, Any]:
+        with self._lock:
+            if self._doc is None or self._browser_link is None:
+                return {"ok": False, "error": "请在打包版客户端解锁后操作"}
+            try:
+                folder = self._browser_link.prepare_extension(open_folder)
+                return {"ok": True, "folder": str(folder)}
+            except (OSError, subprocess.SubprocessError) as exc:
+                return {"ok": False, "error": f"无法准备浏览器扩展: {exc}"}
+
+    def _shutdown(self) -> None:
+        if self._browser_link:
+            self._browser_link.close()
+        if self._global_search:
+            self._global_search.close()
+        self._storage.stop_watching()
 
     def _notify_frontend_external_change(self) -> None:
         if self._window is not None:
@@ -205,85 +274,13 @@ class VaultApi:
                 bucket.append(clean_t)
 
     @staticmethod
-    def _entry_plain_fingerprint(entry: AccountEntry, crypto: CryptoEngine) -> Dict[str, Any]:
-        """Return a deterministic decrypted dict (excluding updated_at) for 3-way comparison."""
-        plain = decrypt_entry_for_view(entry, crypto)
-        return plain.model_dump(exclude={"updated_at"})
-
-    @classmethod
     def _three_way_merge_docs(
-        cls,
-        base: VaultDocument,
-        local: VaultDocument,
-        remote: VaultDocument,
-        crypto: CryptoEngine,
+        base: VaultDocument, local: VaultDocument, remote: VaultDocument, crypto: CryptoEngine,
+        revision: str, choices: Dict[str, str],
     ) -> VaultDocument:
-        """
-        Merge local in-memory changes with external on-disk edits at entry & category granularity.
-        When the exact same entry was modified on both sides, local user intent takes precedence.
-        """
-        base_map = {e.id: e for e in base.entries}
-        local_map = {e.id: e for e in local.entries}
-        remote_map = {e.id: e for e in remote.entries}
+        merged_entries = merge_entries(base, local, remote, crypto, revision, choices)
 
-        fp_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
-
-        def get_fp(side: str, ent: AccountEntry) -> Dict[str, Any]:
-            key = (side, ent.id)
-            if key not in fp_cache:
-                fp_cache[key] = cls._entry_plain_fingerprint(ent, crypto)
-            return fp_cache[key]
-
-        merged_entries: List[AccountEntry] = []
-        handled_ids: set[str] = set()
-
-        # 1. Process entries present in local (preserving local ordering & newly added items)
-        for ent in local.entries:
-            eid = ent.id
-            if eid not in base_map:
-                merged_entries.append(ent.model_copy(deep=True))
-                handled_ids.add(eid)
-                continue
-
-            local_changed = get_fp("local", ent) != get_fp("base", base_map[eid])
-            if eid not in remote_map:
-                # Deleted externally: keep only if local explicitly modified it
-                if local_changed:
-                    merged_entries.append(ent.model_copy(deep=True))
-                handled_ids.add(eid)
-                continue
-
-            remote_ent = remote_map[eid]
-            remote_changed = get_fp("remote", remote_ent) != get_fp("base", base_map[eid])
-            if local_changed:
-                merged_entries.append(ent.model_copy(deep=True))
-            elif remote_changed:
-                merged_entries.append(remote_ent.model_copy(deep=True))
-            else:
-                merged_entries.append(remote_ent.model_copy(deep=True))
-            handled_ids.add(eid)
-
-        # 2. Include entries added externally or modified externally despite local deletion
-        remote_insertions: List[AccountEntry] = []
-        for ent in remote.entries:
-            eid = ent.id
-            if eid in handled_ids:
-                continue
-            if eid not in base_map:
-                # Newly added in external editor
-                remote_insertions.append(ent.model_copy(deep=True))
-                handled_ids.add(eid)
-            else:
-                # Deleted locally: preserve only if external editor modified this entry
-                remote_changed = get_fp("remote", ent) != get_fp("base", base_map[eid])
-                if remote_changed:
-                    remote_insertions.append(ent.model_copy(deep=True))
-                handled_ids.add(eid)
-
-        if remote_insertions:
-            merged_entries.extend(remote_insertions)
-
-        # 3. Merge categories respecting deletions and additions on both sides
+        # Merge categories respecting deletions and additions on both sides
         base_cats = set(base.categories)
         deleted_remote_cats = base_cats - set(remote.categories)
         surviving_entry_cats = {e.category for e in merged_entries}
@@ -301,7 +298,7 @@ class VaultApi:
             if e.category not in merged_cats:
                 merged_cats.append(e.category)
 
-        # 4. Merge saved quick tags
+        # Merge saved quick tags
         base_tags = base.header.saved_tags or {}
         local_tags = local.header.saved_tags or {}
         remote_tags = remote.header.saved_tags or {}
@@ -328,72 +325,80 @@ class VaultApi:
         merged_header.saved_tags = merged_saved_tags
         merged_header.updated_at = now_timestamp()
 
-        return VaultDocument(
+        merged = VaultDocument(
             header=merged_header,
             categories=merged_cats,
             entries=merged_entries,
         )
+        upgrade_private_header(merged, crypto)
+        return merged
 
     @staticmethod
     def _conflict_error_response(exc: ExternalConflictError) -> Dict[str, Any]:
-        return {
-            "ok": False,
-            "conflict": True,
-            "external_changed": True,
-            "error": str(exc),
-        }
+        result = {"ok": False, "conflict": True, "external_changed": True, "error": str(exc)}
+        if isinstance(exc, FieldConflict):
+            result.update(field_conflicts=exc.conflicts, revision=exc.revision)
+        return result
+
+    def _read_external(self) -> tuple[VaultDocument, str, bool]:
+        assert self._crypto is not None and self._doc is not None
+        raw, revision = self._storage.read_snapshot()
+        try:
+            remote = loads_vault(raw)
+        except yaml.YAMLError as exc:
+            raise ValueError("外部文件的 Markdown 头部格式无效") from exc
+        if not remote.header.verifier or remote.header.salt != self._doc.header.salt:
+            raise CryptoIntegrityError("外部文件缺少验证信息或已更换主密码，请先锁定并重新解锁")
+        if self._crypto.decrypt_token(remote.header.verifier, aad=VERIFIER_AAD) not in VALID_VERIFIERS:
+            raise CryptoIntegrityError("外部密码库校验失败")
+        return remote, revision, seal_document_entries(remote, self._crypto)
+
+    def _resolve_external(
+        self, candidate: VaultDocument, mode: ConflictMode
+    ) -> tuple[VaultDocument, Optional[str], Optional[str]]:
+        """Bind the pending write and its pre-edit snapshot to the same disk revision."""
+        if mode == "abort":
+            return candidate, None, None
+        if mode not in ("merge", "overwrite") and not isinstance(mode, dict):
+            raise ValueError("无法识别的冲突处理方式")
+        if mode == "overwrite" and not self._storage.vault_path.exists():
+            return candidate, "", None
+        assert self._base_doc is not None and self._crypto is not None
+        remote, revision, sealed = self._read_external()
+        sealed_backup = dumps_vault(remote) if sealed else None
+        if mode == "overwrite":
+            return candidate, revision, sealed_backup
+        choices = {}
+        if isinstance(mode, dict):
+            if mode.get("revision") != revision:
+                raise ExternalConflictError("选择冲突字段期间文件再次变化，请重新合并")
+            choices = mode.get("choices")
+            if not isinstance(choices, dict) or any(v not in ("local", "remote") for v in choices.values()):
+                raise ValueError("合并选项无效，请重新选择")
+        merged = self._three_way_merge_docs(
+            self._base_doc, candidate, remote, self._crypto, revision, choices
+        )
+        self._ensure_saved_tags(merged)
+        return merged, revision, sealed_backup
 
     def _commit_doc_mutation(
-        self, candidate_doc: VaultDocument, conflict_mode: str = "abort"
+        self, candidate_doc: VaultDocument, conflict_mode: ConflictMode = "abort"
     ) -> bool:
-        """
-        Persist candidate_doc according to conflict_mode ('abort' | 'merge' | 'overwrite').
-        Updates self._doc and self._base_doc only after disk write succeeds.
-        Returns True if external plaintext fields were auto-sealed during merge.
-        """
+        """Accept a new baseline only after every conflict is settled and the disk write succeeds."""
         assert self._crypto is not None and self._crypto.is_unlocked
-        mode = (conflict_mode or "abort").strip().lower()
-        if (
-            candidate_doc.header.salt
-            and candidate_doc.header.verifier
-            and not is_v2_encrypted_token(candidate_doc.header.verifier)
-        ):
-            candidate_doc.header.verifier = self._crypto.encrypt_value(
-                VERIFIER_PLAINTEXT, aad=VERIFIER_AAD
-            )
+        mode = conflict_mode if isinstance(conflict_mode, dict) else (conflict_mode or "abort").strip().lower()
+        candidate_doc, revision, backup = self._resolve_external(candidate_doc, mode)
+        if candidate_doc.header.verifier and not is_v2_encrypted_token(candidate_doc.header.verifier):
+            candidate_doc.header.verifier = self._crypto.encrypt_value(VERIFIER_PLAINTEXT, aad=VERIFIER_AAD)
             candidate_doc.header.vault_version = max(candidate_doc.header.vault_version, 2)
+        upgrade_private_header(candidate_doc, self._crypto)
         candidate_doc.header.updated_at = now_timestamp()
-
-        if mode == "overwrite":
-            self._storage.write_markdown(dumps_vault(candidate_doc), force=True)
-            self._doc = candidate_doc
-            self._base_doc = candidate_doc.model_copy(deep=True)
-            return False
-
-        if mode == "merge":
-            raw_md = self._storage.read_markdown()
-            remote_doc = loads_vault(raw_md)
-            if remote_doc.header.salt and remote_doc.header.salt != candidate_doc.header.salt:
-                raise CryptoIntegrityError("外部文件已更换主密码盐值，无法自动合并，请先重新加载文件")
-            was_sealed = seal_document_entries(remote_doc, self._crypto)
-            for entry in remote_doc.entries:
-                decrypt_entry_for_view(entry, self._crypto)
-            base_ref = self._base_doc if self._base_doc is not None else candidate_doc
-            merged_doc = self._three_way_merge_docs(
-                base_ref, candidate_doc, remote_doc, self._crypto
-            )
-            self._ensure_saved_tags(merged_doc)
-            merged_doc.header.updated_at = now_timestamp()
-            self._storage.write_markdown(dumps_vault(merged_doc), force=True)
-            self._doc = merged_doc
-            self._base_doc = merged_doc.model_copy(deep=True)
-            return was_sealed
-
-        # Default: 'abort' — raises ExternalConflictError if disk hash diverged
-        self._storage.write_markdown(dumps_vault(candidate_doc), force=False)
+        self._storage.write_markdown(
+            dumps_vault(candidate_doc), expected_revision=revision, sealed_backup=backup
+        )
         self._doc = candidate_doc
         self._base_doc = candidate_doc.model_copy(deep=True)
-        return False
+        return backup is not None
 
     def _serialize_unlocked_state(self, auto_sealed: bool = False) -> Dict[str, Any]:
         if self._doc is None or self._crypto is None or not self._crypto.is_unlocked:
@@ -421,6 +426,7 @@ class VaultApi:
             "lock_on_minimize": self._storage.lock_on_minimize,
             "vault_path": str(self._storage.vault_path),
             "vault_name": self._doc.header.vault_name,
+            "vault_version": self._doc.header.vault_version,
             "updated_at": self._doc.header.updated_at,
             "categories": categories,
             "entries": redacted_entries,
@@ -449,6 +455,8 @@ class VaultApi:
                 "exists": exists,
                 "quick_unlock": quick_unlock.status(doc.header.salt if doc else ""),
                 "quick_search_shortcut": self._storage.quick_search_shortcut,
+                "global_search_enabled": self._storage.global_search_enabled,
+                "global_search_supported": sys.platform in ("win32", "darwin"),
                 "is_unlocked": bool(self._crypto and self._crypto.is_unlocked),
                 "app_version": __version__,
                 "auto_check_updates": self._storage.auto_check_updates,
@@ -459,7 +467,9 @@ class VaultApi:
                 "external_changed": self._storage.external_changed,
             }
 
-    def set_quick_search_shortcut(self, shortcut: str) -> Dict[str, Any]:
+    def set_quick_search_shortcut(
+        self, shortcut: str, global_enabled: Optional[bool] = None
+    ) -> Dict[str, Any]:
         # Ctrl / Command is implied on each platform.
         if not isinstance(shortcut, str) or not re.fullmatch(r"(Shift[+])?[A-Z0-9]", shortcut):
             return {"ok": False, "error": "请使用字母或数字组合键"}
@@ -468,12 +478,36 @@ class VaultApi:
             "Shift+V", "Shift+Z", "Shift+R", "Shift+W", "Shift+Q",
         }:
             return {"ok": False, "error": "该快捷键已保留，请换一个组合"}
+        if global_enabled is not None and not isinstance(global_enabled, bool):
+            return {"ok": False, "error": "系统快捷键开关必须是布尔值"}
         with self._lock:
+            saved = self._storage.global_search_enabled
+            enabled = saved if global_enabled is None else global_enabled
+            new_registration = None
+            if enabled and self._global_search is None:
+                if self._window is None:
+                    return {"ok": False, "error": "桌面窗口尚未就绪"}
+                try:
+                    new_registration = global_search.register(self._window, self._on_background, self.quit_app)
+                except OSError as exc:
+                    return {"ok": False, "error": f"无法开启系统快捷键和后台运行。{exc}"}
             try:
-                self._storage.set_quick_search_shortcut(shortcut)
+                if enabled != saved or shortcut != self._storage.quick_search_shortcut:
+                    self._storage.set_quick_search_shortcut(shortcut, enabled)
             except OSError as exc:
+                if new_registration:
+                    new_registration.close()
                 return {"ok": False, "error": str(exc)}
+            if new_registration:
+                self._global_search = new_registration
+            if not enabled and self._global_search:
+                self._global_search.close()
+                self._global_search = None
             return {"ok": True}
+
+    def finish_global_search(self, return_focus: bool) -> None:
+        if self._global_search:
+            self._global_search.finish(return_focus)
 
     def set_auto_lock_prefs(
         self, auto_lock_minutes: int, lock_on_minimize: bool = False
@@ -530,7 +564,13 @@ class VaultApi:
             )
             self._ensure_saved_tags(doc)
             md_text = dumps_vault(doc)
-            self._storage.write_markdown(md_text, force=True)
+            try:
+                if self._storage.exists():
+                    raise FileExistsError("目标已存在，请打开已有库或选择空文件")
+                self._storage.write_markdown(md_text)
+            except (OSError, ExternalConflictError) as exc:
+                engine.lock()
+                return {"ok": False, "error": f"创建密码库失败: {exc}"}
             self._storage.start_watching(self._notify_frontend_external_change)
 
             self._crypto = engine
@@ -545,24 +585,22 @@ class VaultApi:
                 return {"ok": False, "error": "当前路径下尚未创建密码库文件"}
 
             try:
-                raw_md = self._storage.read_markdown()
+                raw_md, revision = self._storage.read_snapshot()
                 doc = loads_vault(raw_md)
             except Exception as exc:
                 return {"ok": False, "error": f"解析 Markdown 文件失败: {exc}"}
 
             # Support unlocking a hand-crafted Markdown file that hasn't initialized salt/verifier yet
             if not doc.header.salt or not doc.header.verifier:
+                if doc.header.salt or doc.header.verifier:
+                    return {"ok": False, "error": "密码库头部缺少盐值或校验信息，请从完整备份恢复"}
+                policy_error = validate_master_password_policy(master_password)
+                if policy_error:
+                    return {"ok": False, "error": policy_error}
                 engine, salt_b64, verifier = CryptoEngine.create_new(master_password)
                 doc.header.salt = salt_b64
                 doc.header.verifier = verifier
-                seal_document_entries(doc, engine)
-                self._ensure_saved_tags(doc)
-                doc.header.updated_at = now_timestamp()
-                self._storage.write_markdown(dumps_vault(doc), force=True)
-                self._crypto = engine
-                self._doc = doc
-                self._base_doc = doc.model_copy(deep=True)
-                return self._serialize_unlocked_state(auto_sealed=True)
+                return self._finish_unlock(doc, engine, revision, initializing=True)
 
             try:
                 engine = CryptoEngine.unlock_existing(
@@ -576,46 +614,58 @@ class VaultApi:
             except CryptoError as exc:
                 return {"ok": False, "error": f"加密校验异常: {exc}"}
 
-            return self._finish_unlock(doc, engine)
+            return self._finish_unlock(doc, engine, revision)
 
-    def _finish_unlock(self, doc: VaultDocument, engine: CryptoEngine) -> Dict[str, Any]:
+    def _finish_unlock(
+        self, doc: VaultDocument, engine: CryptoEngine, revision: str, initializing: bool = False
+    ) -> Dict[str, Any]:
         # Verify entries can decrypt cleanly & auto-seal any external plaintext edits
         try:
             was_sealed = seal_document_entries(doc, engine)
             for entry in doc.entries:
                 decrypt_entry_for_view(entry, engine)
-        except CryptoIntegrityError as exc:
+        except CryptoError as exc:
             engine.lock()
             return {"ok": False, "error": f"部分加密字段损坏或与当前主密码不匹配: {exc}"}
 
         tags_seeded = self._ensure_saved_tags(doc)
-        if was_sealed or tags_seeded:
+        if initializing or was_sealed or tags_seeded:
             doc.header.updated_at = now_timestamp()
-            self._storage.write_markdown(dumps_vault(doc), force=True)
+            try:
+                content = dumps_vault(doc)
+                self._storage.write_markdown(
+                    content, expected_revision=revision,
+                    sealed_backup=content if initializing or was_sealed else None,
+                )
+            except (OSError, ValueError, ExternalConflictError) as exc:
+                engine.lock()
+                return {"ok": False, "error": f"无法保存密码库，请重新解锁: {exc}"}
+        else:
+            self._storage.accept_revision(revision)
 
         self._crypto = engine
         self._doc = doc
         self._base_doc = doc.model_copy(deep=True)
-        return self._serialize_unlocked_state(auto_sealed=was_sealed)
+        return self._serialize_unlocked_state(auto_sealed=initializing or was_sealed)
 
     def unlock_with_device(self) -> Dict[str, Any]:
         with self._lock:
             if self._doc is not None:
                 return {"ok": False, "error": "密码库已解锁"}
             try:
-                raw = self._storage.read_markdown()
+                raw, revision = self._storage.read_snapshot()
                 doc = loads_vault(raw)
                 if not doc.header.verifier or not doc.header.salt:
                     return {"ok": False, "error": "请先使用主密码初始化密码库"}
                 engine = quick_unlock.unlock(doc.header)
-                if self._storage.read_markdown() != raw:
+                if self._storage.read_snapshot()[1] != revision:
                     engine.lock()
                     return {"ok": False, "error": "验证期间密码库已变化，请重新解锁"}
             except subprocess.TimeoutExpired:
                 return {"ok": False, "error": "系统验证超时，请输入主密码"}
             except (OSError, ValueError, CryptoError) as exc:
                 return {"ok": False, "error": f"快捷解锁未完成，请使用主密码。{exc}"}
-            return self._finish_unlock(doc, engine)
+            return self._finish_unlock(doc, engine, revision)
 
     def configure_quick_unlock(
         self, enabled: bool, automatic: bool, master_password: str = ""
@@ -651,6 +701,8 @@ class VaultApi:
                 self._crypto = None
             self._doc = None
             self._base_doc = None
+            self._backup_preview = None
+            self._csv_preview = None
             return self.get_status()
 
     def reload_from_disk(self) -> Dict[str, Any]:
@@ -659,85 +711,114 @@ class VaultApi:
             if self._crypto is None or not self._crypto.is_unlocked:
                 return {"ok": False, "error": "密码库已锁定，请先解锁"}
             try:
-                raw_md = self._storage.read_markdown()
-                doc = loads_vault(raw_md)
-                was_sealed = seal_document_entries(doc, self._crypto)
+                doc, revision, was_sealed = self._read_external()
                 for entry in doc.entries:
                     decrypt_entry_for_view(entry, self._crypto)
                 tags_seeded = self._ensure_saved_tags(doc)
                 if was_sealed or tags_seeded:
                     doc.header.updated_at = now_timestamp()
-                    self._storage.write_markdown(dumps_vault(doc), force=True)
+                    content = dumps_vault(doc)
+                    self._storage.write_markdown(
+                        content, expected_revision=revision, sealed_backup=content if was_sealed else None,
+                    )
+                else:
+                    self._storage.accept_revision(revision)
                 self._doc = doc
                 self._base_doc = doc.model_copy(deep=True)
                 return self._serialize_unlocked_state(auto_sealed=was_sealed)
             except Exception as exc:
                 return {"ok": False, "error": f"重新读取本地文件失败: {exc}"}
 
-    def list_backups(self) -> Dict[str, Any]:
-        """List tiered historical snapshots in .vault_backups for the current vault."""
+    def list_backups(self, entry_id: str = "") -> Dict[str, Any]:
+        """With an entry ID, show only versions relevant to that account."""
         with self._lock:
             if self._doc is None or self._crypto is None or not self._crypto.is_unlocked:
                 return {"ok": False, "error": "密码库已锁定"}
-            raw_list = self._storage.list_backups()
-            enriched: List[Dict[str, Any]] = []
-            for item in raw_list:
-                entry_count: Optional[int] = None
+            self._backup_preview = None
+            current = self._find_entry(entry_id) if entry_id else None
+            if entry_id and not current:
+                return {"ok": False, "error": "账号已不存在，请从历史快照中找回"}
+            live = decrypt_entry_for_view(current, self._crypto) if current else None
+            last = live
+            enriched = []
+            for item in self._storage.list_backups():
                 try:
-                    md_text = self._storage.read_backup_markdown(item["filename"])
-                    parsed = loads_vault(md_text)
-                    entry_count = len(parsed.entries)
-                except Exception:
-                    pass
-                enriched.append({**item, "entry_count": entry_count})
+                    parsed = loads_vault(self._storage.read_backup_markdown(item["filename"]))
+                    item["entry_count"] = len(parsed.entries)
+                    item["requires_password"] = parsed.header.salt != self._doc.header.salt
+                    if live:
+                        old = next((e for e in parsed.entries if e.id == entry_id), None)
+                        if not old:
+                            continue
+                        if not item["requires_password"]:
+                            plain = decrypt_entry_for_view(old, self._crypto)
+                            if not changed_fields(last, plain):
+                                continue
+                            last = plain
+                            fields = changed_fields(live, plain)
+                            if not fields:
+                                continue
+                            item["fields"] = [FIELD_LABELS[k] for k in fields]
+                except (OSError, ValueError, CryptoError, yaml.YAMLError) as exc:
+                    item["error"] = f"快照无法读取（{type(exc).__name__}）"
+                enriched.append(item)
             return {"ok": True, "backups": enriched}
 
-    def restore_backup(self, filename: str) -> Dict[str, Any]:
-        """
-        Restore a snapshot from .vault_backups (automatically backing up the current .md first).
-        """
+    def preview_backup(self, filename: str, backup_password: str = "") -> Dict[str, Any]:
+        """Authenticate a snapshot and describe changes without exposing secret values."""
         with self._lock:
             if self._doc is None or self._crypto is None or not self._crypto.is_unlocked:
                 return {"ok": False, "error": "密码库已锁定"}
+            self._backup_preview = None
             try:
-                backup_md = self._storage.read_backup_markdown(filename)
-                restored_doc = loads_vault(backup_md)
-            except Exception as exc:
-                return {"ok": False, "error": f"读取备份快照失败: {exc}"}
+                snapshot = loads_vault(self._storage.read_backup_markdown(filename))
+                if snapshot.header.salt and snapshot.header.salt != self._doc.header.salt and not backup_password:
+                    return {"ok": False, "requires_backup_password": True, "error": "请输入创建快照时的主密码"}
+                preview = BackupPreview(filename, self._doc, snapshot)
+                changes = preview.verify(self._crypto, backup_password)
+            except InvalidMasterPasswordError:
+                return {"ok": False, "requires_backup_password": True, "error": "历史主密码不正确或快照校验失败"}
+            except yaml.YAMLError:
+                return {"ok": False, "error": "快照的 Markdown 头部格式无效"}
+            except (OSError, ValueError, CryptoError) as exc:
+                return {"ok": False, "error": f"无法验证该快照: {exc}"}
+            self._backup_preview = preview
+            return {
+                "ok": True, "preview_id": preview.preview_id, "changes": changes,
+                "entry_count": len(snapshot.entries), "vault_name": snapshot.header.vault_name,
+            }
 
-            # Snapshot current vault before replacing with historical backup
-            self._storage.write_markdown(backup_md, force=True)
-
-            # Check whether the restored snapshot can be decrypted with the current session key
+    def restore_backup(
+        self, filename: str, entry_id: str = "", password_only: bool = False, preview_id: str = ""
+    ) -> Dict[str, Any]:
+        """Restore the verified snapshot version the user inspected, or verify a direct restore."""
+        with self._lock:
+            if self._doc is None or self._crypto is None or not self._crypto.is_unlocked:
+                return {"ok": False, "error": "密码库已锁定"}
+            if not isinstance(entry_id, str) or not isinstance(password_only, bool):
+                return {"ok": False, "error": "无效的恢复范围"}
+            if not preview_id:
+                result = self.preview_backup(filename)
+                if not result["ok"]:
+                    return result
+                preview_id = result["preview_id"]
+            preview = self._backup_preview
+            if (not preview or preview.preview_id != preview_id or preview.filename != filename
+                    or preview.current is not self._doc):
+                return {"ok": False, "error": "预览已失效，请重新选择快照"}
             try:
-                if restored_doc.header.verifier:
-                    verified = self._crypto.decrypt_token(
-                        restored_doc.header.verifier, aad=VERIFIER_AAD
-                    )
-                    if verified != VERIFIER_PLAINTEXT:
-                        raise CryptoIntegrityError("Verifier mismatch")
-                was_sealed = seal_document_entries(restored_doc, self._crypto)
-                for entry in restored_doc.entries:
-                    decrypt_entry_for_view(entry, self._crypto)
-                tags_seeded = self._ensure_saved_tags(restored_doc)
-                if was_sealed or tags_seeded:
-                    restored_doc.header.updated_at = now_timestamp()
-                    self._storage.write_markdown(dumps_vault(restored_doc), force=True)
-                self._doc = restored_doc
-                self._base_doc = restored_doc.model_copy(deep=True)
-                res = self._serialize_unlocked_state(auto_sealed=was_sealed)
-                res["restored"] = True
-                return res
-            except CryptoError:
-                # Snapshot used an older/different master password; lock cleanly for re-auth
-                self._crypto.lock()
-                self._crypto = None
-                self._doc = None
-                self._base_doc = None
-                status = self.get_status()
-                status["restored"] = True
-                status["requires_unlock"] = True
-                return status
+                candidate = preview.candidate(entry_id, password_only)
+                self._ensure_saved_tags(candidate)
+                if entry_id and not password_only:
+                    restored = next(e for e in candidate.entries if e.id == entry_id)
+                    self._merge_tags_into_saved(candidate, restored.category, restored.tags)
+                self._commit_doc_mutation(candidate)
+            except ExternalConflictError as exc:
+                return self._conflict_error_response(exc)
+            except (OSError, ValueError, CryptoError) as exc:
+                return {"ok": False, "error": f"恢复快照失败: {exc}"}
+            self._backup_preview = None
+            return {**self._serialize_unlocked_state(), "restored": True, "saved_id": entry_id}
 
     def get_vault_data(self) -> Dict[str, Any]:
         """Return unlocked metadata state (with sensitive secrets redacted for on-demand access)."""
@@ -795,6 +876,22 @@ class VaultApi:
             return self._crypto.decrypt_if_needed(
                 entry.two_fa_recovery, aad=build_field_aad(entry.id, "two_fa_recovery")
             )
+        if key == "recovery_text":
+            text = self._decrypt_single_field(entry, "2fa")
+            return recovery_notes(text, None if entry.totp_secret else extract_totp_from_text(text))
+        if key.startswith("recovery:"):
+            index = int(key[len("recovery:"):])
+            codes = recovery_codes(self._decrypt_single_field(entry, "2fa"))
+            if not 0 <= index < len(codes):
+                raise ValueError("未找到这条恢复码")
+            return codes[index][1]
+        if key.startswith("private:"):
+            name = key[len("private:"):]
+            if name not in entry.private_fields:
+                raise ValueError("未找到私密字段")
+            return self._crypto.decrypt_token(
+                entry.private_fields[name], aad=build_field_aad(entry.id, key)
+            )
         if key.startswith("qa_"):
             try:
                 idx = int(key.split("_", 1)[1])
@@ -845,6 +942,12 @@ class VaultApi:
                 plain_val, auto_clear_seconds=max(0, int(auto_clear_seconds)), sensitive=True
             )
 
+    @staticmethod
+    def _editor_two_fa(totp: str, recovery: str) -> str:
+        if not totp or extract_totp_from_text(recovery) == totp:
+            return recovery
+        return f"TOTP: {totp}\n{recovery}" if recovery else totp
+
     def get_entry_for_edit(self, entry_id: str) -> Dict[str, Any]:
         """Decrypt and return a single entry payload when entering edit/duplicate mode."""
         with self._lock:
@@ -855,17 +958,79 @@ class VaultApi:
                 return {"ok": False, "error": "未找到对应账号记录"}
             try:
                 decrypted = decrypt_entry_for_view(entry, self._crypto).model_dump()
-                totp_val = (decrypted.get("totp_secret") or "").strip()
-                twofa_val = (decrypted.get("two_fa_recovery") or "").strip()
-                if totp_val:
-                    if not twofa_val or twofa_val == totp_val:
-                        decrypted["two_fa_recovery"] = totp_val
-                    elif totp_val not in twofa_val:
-                        decrypted["two_fa_recovery"] = f"TOTP: {totp_val}\n{twofa_val}"
-                    decrypted["totp_secret"] = ""
+                decrypted["two_fa_recovery"] = self._editor_two_fa(
+                    decrypted["totp_secret"].strip(), decrypted["two_fa_recovery"].strip()
+                )
+                decrypted["totp_secret"] = ""
                 return {"ok": True, "entry": decrypted}
             except Exception as exc:
                 return {"ok": False, "error": f"读取编辑数据失败: {exc}"}
+
+    def import_totp_qr(self, current: str, pasted: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock:
+            session = self._crypto
+            if session is None or not session.is_unlocked:
+                return {"ok": False, "error": "密码库已锁定"}
+        try:
+            if pasted is None:
+                if self._window is None:
+                    return {"ok": False, "error": "窗口尚未就绪"}
+                import webview
+
+                picker = webview.FileDialog.OPEN if hasattr(webview, "FileDialog") else webview.OPEN_DIALOG
+                selected = self._window.create_file_dialog(
+                    picker, allow_multiple=False, file_types=("二维码图片 (*.png;*.jpg;*.jpeg;*.webp;*.bmp)",),
+                )
+                if not selected:
+                    return {"ok": False, "cancelled": True}
+                source = Path(selected[0] if isinstance(selected, (list, tuple)) else selected)
+            else:
+                if not isinstance(pasted, str) or not pasted or len(pasted) > 45_000_000:
+                    raise ValueError("图片无效或过大，请裁剪后重试")
+                source = base64.b64decode(pasted, validate=True)
+            uri = decode_totp_image(source)
+        except ImportError as exc:
+            return {"ok": False, "error": f"缺少二维码依赖，请安装 requirements.txt 中的 Pillow 和 zxing-cpp。{exc}"}
+        except (OSError, ValueError, RuntimeError) as exc:
+            return {"ok": False, "error": f"二维码读取失败: {exc}"}
+        with self._lock:
+            if self._crypto is not session or not session.is_unlocked:
+                return {"ok": False, "error": "已锁定或切换密码库，请重新选择图片"}
+            previous = extract_totp_from_text(current)
+            lines = current.splitlines()
+            if previous:
+                for i, line in enumerate(lines):
+                    if previous in line and extract_totp_from_text(line) == previous:
+                        lines[i] = line.replace(previous, uri, 1)
+                        break
+            else:
+                lines.insert(0, uri)
+            return {"ok": True, "value": "\n".join(lines), "replacing": bool(previous)}
+
+    def mark_recovery_code(
+        self, entry_id: str, index: int, used: bool, conflict_mode: ConflictMode = "abort"
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if self._doc is None or self._crypto is None or not self._crypto.is_unlocked:
+                return {"ok": False, "error": "密码库已锁定"}
+            if type(index) is not int or index < 0 or not isinstance(used, bool):
+                return {"ok": False, "error": "无效的恢复码标记"}
+            candidate = self._doc.model_copy(deep=True)
+            entry = next((e for e in candidate.entries if e.id == entry_id), None)
+            if not entry:
+                return {"ok": False, "error": "未找到对应账号"}
+            try:
+                text = set_code_used(self._decrypt_single_field(entry, "2fa"), index, used)
+                entry.two_fa_recovery = self._crypto.encrypt_value(
+                    text, aad=build_field_aad(entry.id, "two_fa_recovery")
+                )
+                entry.updated_at = now_timestamp()
+                sealed = self._commit_doc_mutation(candidate, conflict_mode)
+            except ExternalConflictError as exc:
+                return self._conflict_error_response(exc)
+            except (OSError, ValueError, CryptoError) as exc:
+                return {"ok": False, "error": f"更新恢复码失败: {exc}"}
+            return self._serialize_unlocked_state(sealed)
 
     def preview_totp_secret(self, raw_secret: str) -> Dict[str, Any]:
         """Validate unified 2FA/TOTP text in the editor form and preview live code if a TOTP seed is present."""
@@ -874,7 +1039,7 @@ class VaultApi:
             return {"ok": False, "empty": True}
         if cleaned.lower().startswith("otpauth://"):
             try:
-                token_info = generate_totp_token(cleaned)
+                token_info = generate_totp_token(cleaned.splitlines()[0])
                 return {"ok": True, **token_info}
             except ValueError as exc:
                 return {"ok": False, "invalid_uri": True, "error": str(exc)}
@@ -927,7 +1092,7 @@ class VaultApi:
     def save_entry(
         self,
         payload: Dict[str, Any],
-        conflict_mode: str = "abort",
+        conflict_mode: ConflictMode = "abort",
         allow_risky_notes: bool = False,
     ) -> Dict[str, Any]:
         """Create or update an account entry and persist to the single Markdown file."""
@@ -967,6 +1132,15 @@ class VaultApi:
             else:
                 tags = [str(t).strip() for t in raw_tags if str(t).strip()]
 
+            try:
+                private_fields = validate_private_fields(payload.get("private_fields", {}))
+                expires_on = validate_expiry_date(str(payload.get("expires_on", "")).strip())
+                login_via = str(payload.get("login_via", "")).strip()
+                if len(login_via.splitlines()) > 1:
+                    raise ValueError("第三方登录信息不能包含换行")
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+
             raw_qas = payload.get("security_questions", []) or []
             qas: List[SecurityQA] = []
             for item in raw_qas:
@@ -997,16 +1171,41 @@ class VaultApi:
                 password=str(payload.get("password", "")),
                 phone=str(payload.get("phone", "")).strip(),
                 recovery_email=str(payload.get("recovery_email", "")).strip(),
+                login_via=login_via,
+                expires_on=expires_on,
                 url=str(payload.get("url", "")).strip(),
                 totp_secret=totp_secret,
                 security_questions=qas,
                 two_fa_recovery=str(payload.get("two_fa_recovery", "")).strip(),
                 notes=notes_text,
                 custom_fields=payload.get("custom_fields") or existing_custom,
+                private_fields=private_fields,
                 updated_at=now_timestamp(),
             )
 
+            previous = candidate_doc.entries[existing_idx] if existing_idx is not None else None
+            if previous and previous.totp_secret and not plain_entry.totp_secret:
+                # The editor presents a single box. A note edit must not move an existing TOTP
+                # seed into a second field and conflict with an unrelated external update.
+                prior = decrypt_entry_for_view(previous, self._crypto)
+                edited = plain_entry.two_fa_recovery
+                first_line, _, remainder = edited.partition("\n")
+                if self._editor_two_fa(prior.totp_secret, prior.two_fa_recovery) == edited:
+                    plain_entry.totp_secret = prior.totp_secret
+                    plain_entry.two_fa_recovery = prior.two_fa_recovery
+                elif first_line in (prior.totp_secret, f"TOTP: {prior.totp_secret}"):
+                    # Editing only the recovery section must keep the original standalone seed.
+                    plain_entry.totp_secret = prior.totp_secret
+                    plain_entry.two_fa_recovery = remainder
+            if plain_entry.password:
+                if previous and self._decrypt_single_field(previous, "password") == plain_entry.password:
+                    plain_entry.password_changed_at = previous.password_changed_at
+                else:
+                    plain_entry.password_changed_at = plain_entry.updated_at
+
             encrypted_entry = encrypt_entry_for_storage(plain_entry, self._crypto)
+            if existing_idx is not None and "private_fields" not in payload:
+                encrypted_entry.private_fields = candidate_doc.entries[existing_idx].private_fields
 
             if category not in candidate_doc.categories:
                 candidate_doc.categories.append(category)
@@ -1030,7 +1229,52 @@ class VaultApi:
             res["saved_id"] = encrypted_entry.id
             return res
 
-    def delete_entry(self, entry_id: str, conflict_mode: str = "abort") -> Dict[str, Any]:
+    def batch_update_entries(
+        self, entry_ids: List[str], category: str, add_tags: List[str], remove_tags: List[str],
+        conflict_mode: ConflictMode = "abort",
+    ) -> Dict[str, Any]:
+        """Apply one metadata-only edit in a single transaction and snapshot."""
+        with self._lock:
+            if self._doc is None or self._crypto is None or not self._crypto.is_unlocked:
+                return {"ok": False, "error": "密码库已锁定"}
+            if not all(isinstance(items, list) and all(isinstance(x, str) and x.strip() for x in items)
+                       for items in (entry_ids, add_tags, remove_tags)) or not entry_ids:
+                return {"ok": False, "error": "请选择有效账号并填写有效的标签"}
+            if not isinstance(category, str) or (category and category not in self._doc.categories):
+                return {"ok": False, "error": "所选分类已不存在"}
+            if any(re.search(r"[\r\n`,，]", tag) for tag in add_tags):
+                return {"ok": False, "error": "标签不能包含换行、逗号或反引号"}
+            added = list(dict.fromkeys(t.strip() for t in add_tags))
+            removed = {t.strip() for t in remove_tags}
+            if removed.intersection(added):
+                return {"ok": False, "error": "同一标签不能同时添加和移除"}
+            selected = set(entry_ids)
+            if len(selected) != len(entry_ids) or not selected.issubset({e.id for e in self._doc.entries}):
+                return {"ok": False, "error": "批量选择已失效，请重新选择账号"}
+            candidate = self._doc.model_copy(deep=True)
+            count = 0
+            for entry in candidate.entries:
+                if entry.id not in selected:
+                    continue
+                target = category or entry.category
+                tags = [t for t in dict.fromkeys([*entry.tags, *added]) if t not in removed]
+                if (target, tags) == (entry.category, entry.tags):
+                    continue
+                entry.category, entry.tags = target, tags
+                entry.updated_at = now_timestamp()
+                self._merge_tags_into_saved(candidate, target, tags)
+                count += 1
+            if not count:
+                return {"ok": False, "error": "当前选择没有需要修改的内容"}
+            try:
+                sealed = self._commit_doc_mutation(candidate, conflict_mode)
+            except ExternalConflictError as exc:
+                return self._conflict_error_response(exc)
+            except (OSError, ValueError, CryptoError) as exc:
+                return {"ok": False, "error": f"批量整理失败: {exc}"}
+            return {**self._serialize_unlocked_state(sealed), "changed_count": count}
+
+    def delete_entry(self, entry_id: str, conflict_mode: ConflictMode = "abort") -> Dict[str, Any]:
         """Delete an account entry by ID."""
         with self._lock:
             if self._doc is None or self._crypto is None or not self._crypto.is_unlocked:
@@ -1048,7 +1292,7 @@ class VaultApi:
                 return {"ok": False, "error": f"删除失败: {exc}"}
             return self._serialize_unlocked_state(auto_sealed=was_sealed)
 
-    def toggle_favorite(self, entry_id: str, conflict_mode: str = "abort") -> Dict[str, Any]:
+    def toggle_favorite(self, entry_id: str, conflict_mode: ConflictMode = "abort") -> Dict[str, Any]:
         """Toggle favorite star on an account entry."""
         with self._lock:
             if self._doc is None or self._crypto is None or not self._crypto.is_unlocked:
@@ -1071,7 +1315,7 @@ class VaultApi:
                 return {"ok": False, "error": f"更新星标失败: {exc}"}
             return self._serialize_unlocked_state(auto_sealed=was_sealed)
 
-    def add_category(self, name: str, conflict_mode: str = "abort") -> Dict[str, Any]:
+    def add_category(self, name: str, conflict_mode: ConflictMode = "abort") -> Dict[str, Any]:
         """Add a new category heading to the Markdown vault."""
         with self._lock:
             if self._doc is None or self._crypto is None or not self._crypto.is_unlocked:
@@ -1092,7 +1336,7 @@ class VaultApi:
             return self._serialize_unlocked_state(auto_sealed=was_sealed)
 
     def rename_category(
-        self, old_name: str, new_name: str, conflict_mode: str = "abort"
+        self, old_name: str, new_name: str, conflict_mode: ConflictMode = "abort"
     ) -> Dict[str, Any]:
         """Rename an existing category and update all its entries."""
         with self._lock:
@@ -1132,7 +1376,7 @@ class VaultApi:
             return self._serialize_unlocked_state(auto_sealed=was_sealed)
 
     def delete_category(
-        self, name: str, move_to: str = "未分类", conflict_mode: str = "abort"
+        self, name: str, move_to: str = "未分类", conflict_mode: ConflictMode = "abort"
     ) -> Dict[str, Any]:
         """Delete a category; if it has entries, move them to fallback category."""
         with self._lock:
@@ -1168,7 +1412,7 @@ class VaultApi:
             return self._serialize_unlocked_state(auto_sealed=was_sealed)
 
     def add_saved_tag(
-        self, category: str, tag: str, conflict_mode: str = "abort"
+        self, category: str, tag: str, conflict_mode: ConflictMode = "abort"
     ) -> Dict[str, Any]:
         """Save a quick tag under a specific category."""
         with self._lock:
@@ -1189,7 +1433,7 @@ class VaultApi:
             return self._serialize_unlocked_state(auto_sealed=was_sealed)
 
     def delete_saved_tag(
-        self, category: str, tag: str, conflict_mode: str = "abort"
+        self, category: str, tag: str, conflict_mode: ConflictMode = "abort"
     ) -> Dict[str, Any]:
         """Remove a saved quick tag from a category (or across all if category is empty)."""
         with self._lock:
@@ -1235,7 +1479,7 @@ class VaultApi:
         return {"ok": True, "password": pwd}
 
     def change_master_password(
-        self, current_password: str, new_password: str, conflict_mode: str = "abort"
+        self, current_password: str, new_password: str, conflict_mode: ConflictMode = "abort"
     ) -> Dict[str, Any]:
         """Verify current master password and re-encrypt entire vault with a new key & salt."""
         with self._lock:
@@ -1257,32 +1501,15 @@ class VaultApi:
             except InvalidMasterPasswordError:
                 return {"ok": False, "error": "当前主密码输入错误"}
 
-            mode = (conflict_mode or "abort").strip().lower()
+            mode = conflict_mode if isinstance(conflict_mode, dict) else (conflict_mode or "abort").strip().lower()
             if mode == "abort" and self._storage.has_external_conflict():
-                return self._conflict_error_response(
-                    ExternalConflictError(
-                        "检测到本地 .md 文件已被外部修改，为防止覆盖外部改动已中止主密码修改"
-                    )
-                )
-
-            source_doc = self._doc
-            was_sealed = False
-            if mode == "merge":
-                try:
-                    raw_md = self._storage.read_markdown()
-                    remote_doc = loads_vault(raw_md)
-                    if (
-                        remote_doc.header.salt
-                        and remote_doc.header.salt != self._doc.header.salt
-                    ):
-                        return {"ok": False, "error": "外部文件已更换主密码，请先重新加载"}
-                    was_sealed = seal_document_entries(remote_doc, self._crypto)
-                    base_ref = self._base_doc if self._base_doc is not None else self._doc
-                    source_doc = self._three_way_merge_docs(
-                        base_ref, self._doc, remote_doc, self._crypto
-                    )
-                except Exception as exc:
-                    return {"ok": False, "error": f"合并外部修改失败: {exc}"}
+                return self._conflict_error_response(ExternalConflictError("外部文件有变化，已暂停修改主密码"))
+            try:
+                source_doc, revision, backup = self._resolve_external(self._doc, mode)
+            except ExternalConflictError as exc:
+                return self._conflict_error_response(exc)
+            except (OSError, ValueError, CryptoError) as exc:
+                return {"ok": False, "error": f"读取外部修改失败: {exc}"}
 
             # Decrypt all entries in memory using old engine
             plain_entries = [decrypt_entry_for_view(e, self._crypto) for e in source_doc.entries]
@@ -1295,13 +1522,16 @@ class VaultApi:
 
             next_doc = source_doc.model_copy(deep=True)
             next_doc.header.salt = new_salt
-            next_doc.header.verifier = new_verifier
+            next_doc.header.verifier = (
+                new_engine.encrypt_value(PRIVATE_VERIFIER, aad=VERIFIER_AAD)
+                if source_doc.header.vault_version >= 3 else new_verifier
+            )
             next_doc.header.updated_at = now_timestamp()
             next_doc.entries = re_encrypted
 
             try:
                 self._storage.write_markdown(
-                    dumps_vault(next_doc), force=(mode in ("overwrite", "merge"))
+                    dumps_vault(next_doc), expected_revision=revision, sealed_backup=backup
                 )
             except ExternalConflictError as exc:
                 new_engine.lock()
@@ -1317,7 +1547,7 @@ class VaultApi:
             self._crypto = new_engine
             old_engine.lock()
 
-            result = self._serialize_unlocked_state(auto_sealed=was_sealed)
+            result = self._serialize_unlocked_state(auto_sealed=backup is not None)
             if quick_unlock.status(old_salt)["enabled"]:
                 try:
                     quick_unlock.disable(old_salt)
@@ -1339,68 +1569,87 @@ class VaultApi:
             except Exception as exc:
                 return {"ok": False, "error": f"密码体检分析失败: {exc}"}
 
-    def import_csv_content(
-        self,
-        csv_text: str,
-        default_category: str = "外部导入",
-        conflict_mode: str = "abort",
-    ) -> Dict[str, Any]:
-        """Parse mainstream password manager CSV text, deduplicate, encrypt, and persist."""
+    def preview_csv_content(self, csv_text: str, default_category: str = "外部导入") -> Dict[str, Any]:
+        """Parse once, returning only non-secret labels; keep pending credentials encrypted."""
         with self._lock:
             if self._doc is None or self._crypto is None or not self._crypto.is_unlocked:
                 return {"ok": False, "error": "密码库已锁定"}
-
-            clean_cat = (default_category or "外部导入").strip() or "外部导入"
-            candidate_doc = self._doc.model_copy(deep=True)
+            self._csv_preview = None
             try:
-                existing_plain = [
-                    decrypt_entry_for_view(e, self._crypto) for e in candidate_doc.entries
-                ]
-                parsed_res = parse_imported_csv(
-                    csv_text,
-                    default_category=clean_cat,
-                    existing_entries=existing_plain,
+                parsed = parse_imported_csv(
+                    csv_text, default_category=default_category,
+                    existing_entries=(decrypt_entry_for_view(e, self._crypto) for e in self._doc.entries),
                 )
-            except ValueError as exc:
-                return {"ok": False, "error": str(exc)}
-            except Exception as exc:
-                return {"ok": False, "error": f"解析 CSV 数据失败: {exc}"}
+            except (ValueError, csv.Error, CryptoError) as exc:
+                return {"ok": False, "error": f"解析 CSV 失败: {exc}"}
+            entries = [encrypt_entry_for_storage(e, self._crypto) for e in parsed.pop("entries")]
+            preview_id = uuid4().hex
+            self._csv_preview = (preview_id, self._doc, entries, parsed)
+            return {"ok": True, "preview_id": preview_id, **parsed}
 
-            new_plain_entries: List[AccountEntry] = parsed_res["entries"]
+    def cancel_csv_import(self, preview_id: str) -> None:
+        with self._lock:
+            if self._csv_preview and self._csv_preview[0] == preview_id:
+                self._csv_preview = None
+
+    def confirm_csv_import(
+        self, preview_id: str, selected_ids: List[str], conflict_mode: ConflictMode = "abort"
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if self._doc is None or self._crypto is None or not self._crypto.is_unlocked:
+                return {"ok": False, "error": "密码库已锁定"}
+            batch = self._csv_preview
+            if not batch or batch[0] != preview_id or batch[1] is not self._doc:
+                return {"ok": False, "error": "预览已失效，请重新选择 CSV"}
+            _, _, entries, parsed = batch
+            if not isinstance(selected_ids, list) or not all(isinstance(v, str) for v in selected_ids):
+                return {"ok": False, "error": "请选择有效的导入记录"}
+            selected = set(selected_ids)
+            chosen = [entry for entry in entries if entry.id in selected]
+            if len(chosen) != len(selected_ids):
+                return {"ok": False, "error": "选中记录重复或已失效，请重新预览"}
             was_sealed = False
-            if new_plain_entries:
-                encrypted_batch = [
-                    encrypt_entry_for_storage(ent, self._crypto) for ent in new_plain_entries
-                ]
-                for ent in encrypted_batch:
+            if chosen:
+                candidate_doc = self._doc.model_copy(deep=True)
+                for ent in chosen:
                     if ent.category not in candidate_doc.categories:
                         candidate_doc.categories.append(ent.category)
                     if ent.tags:
                         self._merge_tags_into_saved(candidate_doc, ent.category, ent.tags)
-                candidate_doc.entries = encrypted_batch + candidate_doc.entries
-
+                candidate_doc.entries = chosen + candidate_doc.entries
                 try:
-                    was_sealed = self._commit_doc_mutation(
-                        candidate_doc, conflict_mode=conflict_mode
-                    )
+                    was_sealed = self._commit_doc_mutation(candidate_doc, conflict_mode)
                 except ExternalConflictError as exc:
                     return self._conflict_error_response(exc)
-                except Exception as exc:
+                except (OSError, ValueError, CryptoError) as exc:
                     return {"ok": False, "error": f"写入导入记录失败: {exc}"}
+            self._csv_preview = None
+            return {
+                **self._serialize_unlocked_state(auto_sealed=was_sealed),
+                "imported_count": len(chosen),
+                "skipped_duplicates": parsed["skipped_duplicates"],
+                "skipped_empty": parsed["skipped_empty"],
+                "protected_notes": sum(row["protected_notes"] for row in parsed["rows"] if row["id"] in selected),
+                "detected_source": parsed["detected_source"],
+            }
 
-            res = self._serialize_unlocked_state(auto_sealed=was_sealed)
-            res["imported_count"] = parsed_res["imported_count"]
-            res["skipped_duplicates"] = parsed_res["skipped_duplicates"]
-            res["skipped_empty"] = parsed_res["skipped_empty"]
-            res["detected_source"] = parsed_res["detected_source"]
-            return res
-
-    def import_csv_file(
-        self,
-        default_category: str = "外部导入",
-        conflict_mode: str = "abort",
+    def import_csv_content(
+        self, csv_text: str, default_category: str = "外部导入", conflict_mode: ConflictMode = "abort"
     ) -> Dict[str, Any]:
-        """Open native OS file picker for a .csv export and import into current vault."""
+        """Import all distinct rows for callers explicitly supplying CSV content."""
+        with self._lock:
+            preview = self.preview_csv_content(csv_text, default_category)
+            if not preview["ok"]:
+                return preview
+            ids = [row["id"] for row in preview["rows"] if row["kind"] != "duplicate"]
+            return self.confirm_csv_import(preview["preview_id"], ids, conflict_mode)
+
+    def preview_csv_file(self, default_category: str = "外部导入") -> Dict[str, Any]:
+        """Open the system picker without handing a CSV path or its secrets to the webview."""
+        with self._lock:
+            current = self._doc
+            if current is None:
+                return {"ok": False, "error": "密码库已锁定"}
         if self._window is None:
             return {"ok": False, "error": "窗口尚未就绪"}
         import webview
@@ -1428,9 +1677,10 @@ class VaultApi:
         except Exception as exc:
             return {"ok": False, "error": f"读取 CSV 文件失败: {exc}"}
 
-        res = self.import_csv_content(
-            csv_text, default_category=default_category, conflict_mode=conflict_mode
-        )
+        with self._lock:
+            if current is not self._doc:
+                return {"ok": False, "error": "密码库已切换或锁定，请重新选择 CSV"}
+            res = self.preview_csv_content(csv_text, default_category)
         res["source_file"] = chosen.name
         return res
 
@@ -1579,27 +1829,23 @@ class VaultApi:
     def _set_clipboard_text(value: str, sensitive: bool = False) -> None:
         if sys.platform == "darwin":
             if sensitive:
-                try:
-                    from AppKit import NSPasteboard, NSPasteboardTypeString  # type: ignore
+                from AppKit import NSPasteboard, NSPasteboardTypeString  # type: ignore
 
-                    pb = NSPasteboard.generalPasteboard()
-                    pb.clearContents()
-                    pb.setString_forType_(value, NSPasteboardTypeString)
-                    pb.setString_forType_("", "org.nspasteboard.ConcealedType")
-                    pb.setString_forType_("", "org.nspasteboard.TransientType")
-                    return
-                except Exception:
-                    pass
+                pb = NSPasteboard.generalPasteboard()
+                pb.clearContents()
+                for marker in ("org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"):
+                    if pb.setString_forType_("", marker) is False:
+                        raise RuntimeError(f"无法设置剪贴板隐私标记 {marker}")
+                if pb.setString_forType_(value, NSPasteboardTypeString) is False:
+                    raise RuntimeError("无法写入系统剪贴板")
+                return
             env = {**os.environ, "LANG": "en_US.UTF-8", "LC_CTYPE": "UTF-8"}
             subprocess.run(["pbcopy"], input=value.encode("utf-8"), env=env, check=True)
             return
 
         if sys.platform == "win32":
-            try:
-                VaultApi._win32_set_clipboard(value, sensitive=sensitive)
-                return
-            except Exception:
-                pass
+            VaultApi._win32_set_clipboard(value, sensitive=sensitive)
+            return
 
         import tkinter as tk
 
@@ -1678,23 +1924,22 @@ class VaultApi:
         def _set_zero_dword_format(fmt_name: str) -> None:
             fmt_id = user32.RegisterClipboardFormatW(fmt_name)
             if not fmt_id:
-                return
+                raise RuntimeError(f"无法注册剪贴板隐私标记 {fmt_name}")
             h_flag = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4)
             if not h_flag:
-                return
-            p_flag = kernel32.GlobalLock(h_flag)
-            if not p_flag:
-                kernel32.GlobalFree(h_flag)
-                return
-            try:
-                ctypes.memset(p_flag, 0, 4)
-            finally:
-                kernel32.GlobalUnlock(h_flag)
+                raise MemoryError("剪贴板隐私标记分配失败")
             if not user32.SetClipboardData(fmt_id, h_flag):
                 kernel32.GlobalFree(h_flag)
+                raise RuntimeError(f"无法写入剪贴板隐私标记 {fmt_name}")
 
         try:
-            user32.EmptyClipboard()
+            if not user32.EmptyClipboard():
+                raise RuntimeError("无法清空系统剪贴板")
+            # Do not publish sensitive text if any privacy marker fails.
+            if sensitive:
+                _set_zero_dword_format("ExcludeClipboardContentFromMonitorProcessing")
+                _set_zero_dword_format("CanIncludeInClipboardHistory")
+                _set_zero_dword_format("CanUploadToCloudClipboard")
             h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
             if not h_mem:
                 raise MemoryError("剪贴板内存分配失败")
@@ -1709,12 +1954,6 @@ class VaultApi:
             if not user32.SetClipboardData(CF_UNICODETEXT, h_mem):
                 kernel32.GlobalFree(h_mem)
                 raise RuntimeError("写入剪贴板数据失败")
-
-            if sensitive:
-                # Prevent Win+V local clipboard history & Windows Cloud Clipboard synchronization
-                _set_zero_dword_format("ExcludeClipboardContentFromMonitorProcessing")
-                _set_zero_dword_format("CanIncludeInClipboardHistory")
-                _set_zero_dword_format("CanUploadToCloudClipboard")
         finally:
             user32.CloseClipboard()
 
@@ -1765,6 +2004,38 @@ class VaultApi:
         finally:
             user32.CloseClipboard()
 
+    def _switch_vault_path(self, chosen: Path) -> Dict[str, Any]:
+        with self._lock:
+            try:
+                self._storage.set_vault_path(chosen)
+            except (OSError, ValueError) as exc:
+                return {"ok": False, "error": f"切换密码库失败: {exc}"}
+            return self.lock_vault()
+
+    def recent_vaults(self) -> Dict[str, Any]:
+        with self._lock:
+            if self._doc is None:
+                return {"ok": False, "error": "请先解锁密码库"}
+            return {"ok": True, "paths": self._storage.recent_vaults}
+
+    def switch_recent_vault(self, path: str) -> Dict[str, Any]:
+        with self._lock:
+            if self._doc is None or path not in self._storage.recent_vaults:
+                return {"ok": False, "error": "该路径不在最近密码库列表中"}
+            if not Path(path).is_file():
+                return {"ok": False, "error": "文件已移动或不可用，请手动重新选择"}
+            return self._switch_vault_path(Path(path))
+
+    def forget_recent_vault(self, path: str) -> Dict[str, Any]:
+        with self._lock:
+            if self._doc is None:
+                return {"ok": False, "error": "请先解锁密码库"}
+            try:
+                self._storage.forget_recent_vault(path)
+            except (OSError, ValueError) as exc:
+                return {"ok": False, "error": str(exc)}
+            return self.recent_vaults()
+
     def choose_existing_vault_file(self) -> Dict[str, Any]:
         """Open native OS file picker to mount an existing .md vault file."""
         if self._window is None:
@@ -1786,14 +2057,7 @@ class VaultApi:
             return {"ok": False, "cancelled": True}
 
         chosen = Path(result[0] if isinstance(result, (list, tuple)) else result)
-        with self._lock:
-            if self._crypto is not None:
-                self._crypto.lock()
-                self._crypto = None
-            self._doc = None
-            self._base_doc = None
-            self._storage.set_vault_path(chosen)
-            return self.get_status()
+        return self._switch_vault_path(chosen)
 
     def choose_new_vault_location(self) -> Dict[str, Any]:
         """Open native OS save dialog to choose where a new .md vault will be saved."""
@@ -1822,14 +2086,7 @@ class VaultApi:
         if chosen.suffix.lower() != ".md":
             chosen = chosen.with_suffix(".md")
 
-        with self._lock:
-            if self._crypto is not None:
-                self._crypto.lock()
-                self._crypto = None
-            self._doc = None
-            self._base_doc = None
-            self._storage.set_vault_path(chosen)
-            return self.get_status()
+        return self._switch_vault_path(chosen)
 
     def reveal_vault_in_explorer(self) -> Dict[str, Any]:
         """Open OS file manager (Windows Explorer / macOS Finder) and highlight the .md file."""
@@ -1932,7 +2189,7 @@ class VaultApi:
                 force_timer.start()
                 if self._window is not None:
                     try:
-                        self._window.destroy()
+                        self.quit_app()
                         return
                     except Exception:
                         pass

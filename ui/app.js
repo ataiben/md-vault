@@ -5,22 +5,32 @@
   const state = {
     vaultName: "我的账号密码库",
     vaultPath: "",
+    vaultVersion: 2,
     categories: [],
     entries: [],
     tagCounts: {},
     savedTags: {},
     editingCustomFields: null,
-    filterType: "all", // "all" | "favorite" | "health" | "category"
+    recentIds: [],
+    selectedContact: "",
+    checkedBindings: new Set(),
+    globalSearchEnabled: false,
+    globalSearchSupported: false,
+    globalSearchActive: false,
+    filterType: "all", // "all" | "favorite" | "health" | "category" | "expiry"
+    today: localDay(),
     filterCategory: "",
     filterTag: "",
     searchQuery: "",
     selectedId: null,
     mode: "view", // "view" | "edit"
+    editorSession: null,
+    vaultSession: 0,
     revealedSecrets: new Map(),
     totpTimer: null,
     totpState: null,
     healthReport: null,
-    appVersion: "0.2.1",
+    appVersion: "",
     autoCheckUpdates: true,
     autoLockMinutes: 15,
     lockOnMinimize: false,
@@ -89,6 +99,7 @@
     if (card) card.classList.toggle("wide", Boolean(wide));
     $("modal-title").textContent = title;
     $("modal-body").innerHTML = bodyHtml;
+    $("modal-body").scrollTop = 0;
     const footer = $("modal-footer");
     footer.innerHTML = "";
     footerButtons.forEach((btnCfg) => {
@@ -104,7 +115,9 @@
     $("modal-overlay").classList.remove("hidden");
   }
 
-  function closeModal() {
+  function closeModal(returnFocus = true) {
+    if ($("csv-preview")) api().cancel_csv_import($("csv-preview").dataset.previewId);
+    if ($("quick-query") && state.globalSearchActive) finishGlobalSearch(returnFocus !== false);
     $("modal-overlay").classList.add("hidden");
     const card = $("modal-card");
     if (card) card.classList.remove("wide");
@@ -201,7 +214,8 @@
 
   async function refreshTotpFromBackend(entryId) {
     try {
-      const res = await api().get_entry_totp(entryId);
+      const res = await sessionResult(api().get_entry_totp(entryId));
+      if (!res) return;
       if (state.selectedId !== entryId || state.mode !== "view" || state.filterType === "health") {
         return;
       }
@@ -244,6 +258,64 @@
     stopTotpTimer();
     refreshTotpFromBackend(entryId);
     ensureTotpInterval(entryId);
+  }
+
+  async function importTotpQr(image = null) {
+    const input = $("field-2fa");
+    const original = input.value;
+    const session = state.editorSession;
+    const active = () => state.mode === "edit" && state.editorSession === session && !state.lockingInProgress;
+    try {
+      let pasted = null;
+      if (image) {
+        if (image.size > 32 * 1024 * 1024) return showToast("图片超过 32 MB，请先裁剪至二维码区域", "error");
+        pasted = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onerror = () => reject(reader.error);
+          reader.onload = () => resolve(reader.result.split(",")[1]);
+          reader.readAsDataURL(image);
+        });
+      }
+      if (!active()) return;
+      const res = await api().import_totp_qr(original, pasted);
+      if (!active() || res.cancelled) return;
+      if (!res.ok) return showToast(res.error, "error");
+      if (input.value !== original) return showToast("内容已更改，请重新导入二维码", "info");
+      if (res.replacing && !window.confirm("替换当前动态码密钥？其他恢复信息将保留，保存账号后生效。")) return;
+      input.value = res.value;
+      updateEditorTotpPreview();
+      showToast("已识别动态码，请核对后保存账号", "success");
+    } catch (error) {
+      if (active()) showToast("读取二维码失败 · " + error.message, "error");
+    }
+  }
+
+  function addRecoveryCodes() {
+    const input = $("field-2fa");
+    const append = () => {
+      const codes = $("recovery-input").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+      if (!codes.length) return showToast("请填写恢复码，每行一条", "error");
+      if (codes.some(code => /otpauth:\/\/|^- \[[ x]\]|^(?:totp|otp|2fa|secret|动态码|密钥)\s*[:：=]/i.test(code))) {
+        return showToast("这里只需粘贴恢复码，请移除动态码配置和清单标记", "error");
+      }
+      const existing = new Set(input.value.split("\n").map(line => line.trim().replace(/^- \[[ x]\] /i, "")));
+      const additions = [...new Set(codes)].filter(code => !existing.has(code));
+      if (!additions.length) return showToast("这些恢复码已经在列表中", "info");
+      input.value = [input.value.trim(), ...additions.map(code => "- [ ] " + code)].filter(Boolean).join("\n");
+      closeModal();
+      updateEditorTotpPreview();
+      showToast("已添加 " + additions.length + " 条恢复码，保存账号后生效", "success");
+    };
+    openModal({
+      title: "添加一次性恢复码",
+      bodyHtml: '<div class="form-group"><label for="recovery-input">每行一条，重复项会跳过。使用后可在账号详情中标记。</label>' +
+        '<textarea id="recovery-input" rows="7" autocomplete="off" spellcheck="false"></textarea></div>',
+      footerButtons: [
+        { label: "取消", onClick: closeModal },
+        { label: "添加到账号", className: "btn-primary", onClick: append },
+      ],
+    });
+    $("recovery-input").focus();
   }
 
   async function updateEditorTotpPreview() {
@@ -312,10 +384,20 @@
     }
   }
 
+  function clearEditorSecrets() {
+    state.editorSession = null;
+    $("field-password").value = "";
+    $("field-2fa").value = "";
+    $("login-options").replaceChildren();
+    $("field-private-notes").value = "";
+    $("private-rows").replaceChildren();
+    $("qa-rows-container").replaceChildren();
+    $("totp-editor-preview").textContent = "";
+  }
+
   function clearSensitiveDomInputs() {
+    clearEditorSecrets();
     [
-      "field-password",
-      "field-2fa",
       "unlock-password",
       "create-password",
       "create-password-confirm",
@@ -323,29 +405,31 @@
       const el = $(id);
       if (el) el.value = "";
     });
-    const qaBox = $("qa-rows-container");
-    if (qaBox) qaBox.innerHTML = "";
     const detailEl = $("detail-view");
     if (detailEl) detailEl.innerHTML = "";
     const healthEl = $("health-view");
     if (healthEl) healthEl.innerHTML = "";
   }
 
-  async function lockWorkspaceWithReason(reason = "密码库已安全锁定") {
+  // pywebview can deliver a completed operation after a lock or vault switch.
+  async function sessionResult(pending) {
+    const session = state.vaultSession;
+    const result = await pending;
+    return session === state.vaultSession && !state.lockingInProgress ? result : null;
+  }
+
+  async function lockWorkspaceWithReason(reason = "密码库已安全锁定", backendLocked = false) {
     if (state.lockingInProgress) return;
     state.lockingInProgress = true;
     try {
-      stopTotpTimer();
       closeModal();
       closeSettingsPopover();
-      clearSensitiveDomInputs();
-      const status = await api().lock_vault();
-      state.entries = [];
-      state.revealedSecrets.clear();
-      state.healthReport = null;
-      state.mode = "view";
+      clearVaultView();
+      const status = await (backendLocked ? api().get_status() : api().lock_vault());
       renderAuthStatus(status);
       if (reason) showToast(reason, "info");
+    } catch (error) {
+      showToast("锁定状态确认失败，请重新启动客户端 · " + error.message, "error");
     } finally {
       state.lockingInProgress = false;
     }
@@ -375,7 +459,42 @@
     }
   }
 
-  function openConflictModal(retryWithMode) {
+  function openFieldChoices(result, retryWithMode) {
+    const rows = result.field_conflicts.map((item, index) => `
+      <fieldset class="merge-row">
+        <legend>${escapeHtml(item.title)} · ${escapeHtml(item.label)}</legend>
+        ${["local", "remote"].map(side => `<label>
+          <input type="radio" name="choice-${index}" value="${side}">
+          <span><strong>${side === "local" ? "当前窗口" : "外部文件"}</strong>
+            <span class="merge-value">${escapeHtml(item[side])}</span>
+          </span>
+        </label>`).join("")}
+      </fieldset>`).join("");
+    openModal({
+      title: "选择要保留的修改", wide: true,
+      bodyHtml: `<p class="quick-hint">以下字段在两处都有修改。请逐项选择，其余改动会自动合并。密码、私密字段和恢复信息仅显示是否已设置。</p>
+        <div id="merge-choices">${rows}</div>`,
+      footerButtons: [
+        { label: "取消", onClick: closeModal },
+        { label: "合并并保存", className: "btn-primary", onClick: async () => {
+          const choices = {};
+          for (const [i, field] of result.field_conflicts.entries()) {
+            const checked = document.querySelector(`#merge-choices input[name="choice-${i}"]:checked`);
+            if (!checked) {
+              document.querySelector(`#merge-choices input[name="choice-${i}"]`).focus();
+              return showToast("请先为每个冲突字段选择版本", "error");
+            }
+            choices[field.key] = checked.value;
+          }
+          closeModal();
+          await retryWithMode({ revision: result.revision, choices });
+        } },
+      ],
+    });
+  }
+
+  function openConflictModal(result, retryWithMode) {
+    if (result.field_conflicts) return openFieldChoices(result, retryWithMode);
     const syncBtn = $("btn-sync-external");
     if (syncBtn) syncBtn.classList.remove("hidden");
 
@@ -384,10 +503,10 @@
       wide: true,
       bodyHtml: `
         <p style="font-size:13px;line-height:1.65;color:var(--text-primary);margin-bottom:10px">
-          本地 <code>.md</code> 密码库文件在您编辑期间已被外部程序（如 Obsidian、VS Code 或云同步盘）更新。为防止直接覆盖外部改动，本次保存已暂停。
+          ${escapeHtml(result.error)}
         </p>
         <div style="font-size:12.5px;line-height:1.6;color:var(--text-secondary);background:var(--bg-elevated);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);padding:10px 12px">
-          <div>• <strong>智能合并并保存（推荐）</strong>：按条目 ID 自动保留外部新增/修改的其他账号，同时写入您本次修改。</div>
+          <div>• <strong>智能合并并保存（推荐）</strong>：保留双方独立修改的字段。遇到同一字段冲突或一方删除、另一方修改，会先让您选择。</div>
           <div>• <strong>强制覆盖文件</strong>：先将外部版本自动备份至 <code>.vault_backups/</code>，再写入当前窗口数据。</div>
           <div>• <strong>重新加载外部版本</strong>：放弃本次未落盘修改，同步读取磁盘最新文件。</div>
         </div>
@@ -398,7 +517,8 @@
           className: "btn-ghost",
           onClick: async () => {
             closeModal();
-            const res = await api().reload_from_disk();
+            const res = await sessionResult(api().reload_from_disk());
+            if (!res) return;
             if (res.ok) {
               showToast("已重新加载外部最新 .md 文件内容", "info");
               applyUnlockedState(res, state.selectedId);
@@ -444,7 +564,7 @@
   }
 
   function renderUpdateIndicators() {
-    const verText = `v${state.appVersion || "0.2.1"}`;
+    const verText = state.appVersion ? `v${state.appVersion}` : "…";
     const authBtn = $("btn-auth-update");
     const menuBadge = $("topbar-update-label");
     const sidebarBadge = $("sidebar-version-badge");
@@ -499,6 +619,16 @@
     try {
       const status = await api().get_status();
       setQuickKey(status.quick_search_shortcut);
+      state.globalSearchSupported = status.global_search_supported;
+      state.globalSearchEnabled = status.global_search_enabled && state.globalSearchSupported;
+      if (state.globalSearchEnabled) {
+        const registration = await api().set_quick_search_shortcut(quickKey, true);
+        if (!registration.ok) {
+          state.globalSearchEnabled = false;
+          showToast(registration.error, "error");
+        }
+      }
+      $("btn-quit-app").classList.toggle("hidden", !state.globalSearchEnabled);
       if (status.app_version) state.appVersion = status.app_version;
       if (typeof status.auto_check_updates === "boolean") {
         state.autoCheckUpdates = status.auto_check_updates;
@@ -514,7 +644,38 @@
     }
   }
 
+  function clearVaultView() {
+    state.vaultSession++;
+    $("app-workspace").classList.add("hidden");
+    clearSensitiveDomInputs();
+    $("entry-editor").reset();
+    $("field-id").value = "";
+    $("field-category").replaceChildren();
+    $("preset-tags-bar").replaceChildren();
+    state.categories = [];
+    state.savedTags = {};
+    state.tagCounts = {};
+    state.entries = [];
+    state.revealedSecrets.clear();
+    state.recentIds = [];
+    state.selectedContact = "";
+    state.checkedBindings.clear();
+    state.selectedId = null;
+    state.mode = "view";
+    state.filterType = "all";
+    state.filterCategory = state.filterTag = "";
+    state.healthReport = null;
+    state.editingCustomFields = null;
+    stopTotpTimer();
+    clearSearch();
+    $("account-list").replaceChildren();
+    $("category-nav-list").replaceChildren();
+    $("sidebar-tag-cloud").replaceChildren();
+  }
+
   function renderAuthStatus(status) {
+    if (!state.lockingInProgress) clearVaultView();
+    if (state.globalSearchActive && state.vaultPath !== status.vault_path) finishGlobalSearch(false);
     if (status.app_version) state.appVersion = status.app_version;
     if (typeof status.auto_check_updates === "boolean") {
       state.autoCheckUpdates = status.auto_check_updates;
@@ -569,9 +730,11 @@
     }
     state.lastActivityAt = Date.now();
     state.vaultName = res.vault_name || "我的账号密码库";
+    state.vaultVersion = res.vault_version;
     state.vaultPath = res.vault_path || "";
     state.categories = res.categories || [];
     state.entries = res.entries || [];
+    state.today = localDay();
     state.tagCounts = res.tag_counts || {};
     state.savedTags = res.saved_tags || {};
     state.healthReport = null;
@@ -593,7 +756,9 @@
       showToast("已识别外部编辑器填写的明文凭据，并自动使用 AES-256-GCM 加密落盘", "success");
     }
 
-    if (preferredId && state.entries.some((e) => e.id === preferredId)) {
+    if (state.filterType === "expiry" && !getFilteredEntries().some(e => e.id === (preferredId || state.selectedId))) {
+      state.selectedId = getFilteredEntries()[0]?.id || null;
+    } else if (preferredId && state.entries.some((e) => e.id === preferredId)) {
       state.selectedId = preferredId;
       if (state.filterType === "health") state.filterType = "all";
     } else if (!state.selectedId || !state.entries.some((e) => e.id === state.selectedId)) {
@@ -605,6 +770,7 @@
     state.revealedSecrets.clear();
     stopTotpTimer();
     renderWorkspace();
+    if (state.globalSearchActive) openQuickSearch();
   }
 
   // ==================== FILTERING & RENDERING ====================
@@ -635,15 +801,23 @@
       bodyHtml: `
         <label for="quick-record">按下 ${isMac ? "⌘" : "Ctrl"} 和一个字母或数字，可加 Shift</label>
         <input id="quick-record" type="text" readonly>
-        <div class="quick-hint" id="quick-feedback" role="status"></div>`,
+        <div class="quick-hint" id="quick-feedback" role="status"></div>
+        <label class="checkbox-row ${state.globalSearchSupported ? "" : "hidden"}">
+          <input id="global-search-enabled" type="checkbox" ${state.globalSearchEnabled ? "checked" : ""}>
+          <span>允许在其他应用中按 ${isMac ? "⌘ + ⌥ + K" : "Ctrl + Alt + K"} 呼出查找<br>
+          ${isMac ? "点关闭按钮后最小化到程序坞，按 ⌘ + Q 退出。" : "点 × 收到系统托盘，右键托盘图标可打开、锁定或退出。"}<br>隐藏后仍按「自动锁定」设置保护密码库。</span>
+        </label>`,
       footerButtons: [
         { label: "恢复默认", onClick: () => record("K") },
         { label: "取消", onClick: closeModal },
         { label: "保存", className: "btn-primary", onClick: async () => {
           if (!pending) return;
           const key = pending;
-          const result = await api().set_quick_search_shortcut(key);
+          const enabled = $("global-search-enabled").checked && state.globalSearchSupported;
+          const result = await api().set_quick_search_shortcut(key, enabled);
           if (result.ok) {
+            state.globalSearchEnabled = enabled;
+            $("btn-quit-app").classList.toggle("hidden", !enabled);
             setQuickKey(key);
             if (input.isConnected) closeModal();
           } else {
@@ -672,47 +846,328 @@
   function searchText(entry) {
     return [
       entry.title, entry.category, entry.platform, entry.username, entry.phone,
-      entry.recovery_email, entry.url, entry.notes, ...(entry.tags || []),
+      entry.recovery_email, entry.login_via, entry.expires_on, entry.url, entry.notes, ...(entry.tags || []),
     ].join(" ").toLowerCase();
   }
 
-  function openQuickSearch() {
+  function rememberEntry(entry) {
+    if (!state.entries.includes(entry) || !isWorkspaceUnlocked()) return;
+    state.recentIds = [entry.id, ...state.recentIds.filter((id) => id !== entry.id)].slice(0, 10);
+  }
+
+  async function openBrowserSettings() {
+    closeSettingsPopover();
+    let settings = await api().browser_settings();
+    if (!isWorkspaceUnlocked() || state.lockingInProgress) return;
+    if (!settings.available) {
+      openModal({
+        title: "浏览器助手",
+        bodyHtml: "<p>配对需要 Windows 或 macOS 打包版。浏览器会直接启动该应用的可执行文件来转交站点请求。</p>" +
+          "<p class='quick-hint'>打开打包版，在「设置 → 浏览器助手」中加载扩展并配对。源码模式可继续使用系统快捷键查找账号。</p>",
+        footerButtons: [{ label: "关闭", onClick: closeModal }],
+      });
+      return;
+    }
+    openModal({
+      title: "浏览器助手 · 本站查找",
+      bodyHtml: `
+        <div class="browser-guide">
+          <div class="browser-row">
+            <label for="pair-browser">浏览器</label>
+            <select id="pair-browser"><option>Chrome</option><option>Edge</option></select>
+            <strong id="pairing-status" role="status"></strong>
+            <button type="button" class="link-btn" id="unpair-browser">解除配对</button>
+          </div>
+          <p id="pair-error" role="alert"></p>
+          <p>在登录页点击扩展，回到 MD-Vault 选择账号并复制。扩展不会自动填表。</p>
+          <ol id="pair-steps">
+            <li>
+              <strong>打开扩展管理页，开启「开发者模式」</strong>
+              <div class="browser-row">
+                <code id="extensions-url"></code>
+                <button type="button" class="link-btn" id="copy-manager">复制管理页地址</button>
+              </div>
+            </li>
+            <li>
+              <strong>先复制路径，再点浏览器里的「<span id="load-extension"></span>」</strong>
+              <p>${isMac ? "按 ⇧⌘G 粘贴路径并回车" : "在文件选择框的地址栏粘贴路径并回车"}，选中整个文件夹。</p>
+              <div class="browser-row">
+                <button type="button" class="btn btn-ghost btn-sm" id="copy-folder">复制扩展文件夹路径</button>
+                <button type="button" class="link-btn" id="prepare-extension">打开扩展文件夹</button>
+              </div>
+            </li>
+            <li>
+              <label for="pair-id"><strong>从刚安装的 MD-Vault 扩展复制 ID</strong></label>
+              <p>点浏览器工具栏的拼图图标，打开 MD-Vault，点击「复制扩展 ID」。</p>
+              <input id="pair-id" type="text" autocomplete="off" spellcheck="false" placeholder="在这里粘贴 32 位扩展 ID">
+            </li>
+          </ol>
+          <div id="pair-ready">
+            <ol>
+              <li><strong>在扩展里点「测试连接」</strong>
+                <p>测试只检查本机连接，不会发送网址。连接成功后，关闭此设置窗口。</p></li>
+              <li><strong>保持客户端解锁，在 HTTPS 登录页打开扩展</strong>
+                <p>核对网址，点「在桌面端查找账号」。账号的「登录网址」需与当前网站的域名和端口一致。</p></li>
+            </ol>
+            <div class="browser-row">
+              <button type="button" class="btn btn-ghost btn-sm" id="update-extension">更新扩展文件</button>
+              <button type="button" class="link-btn" id="copy-update-manager">复制管理页地址</button>
+              <button type="button" class="link-btn" id="repair-browser">重新配对</button>
+            </div>
+            <p id="update-hint" role="status"></p>
+          </div>
+        </div>`,
+      footerButtons: [
+        { label: "关闭", onClick: closeModal },
+        { label: "配对此浏览器", className: "btn-primary", onClick: () => save(false) },
+      ],
+    });
+    const picker = $("pair-browser");
+    const id = $("pair-id");
+    const status = $("pairing-status");
+    const pairButton = $("modal-footer").querySelector(".btn-primary");
+    picker.value = Object.keys(settings.pairs)[0] || Object.keys(settings.errors)[0] || "Chrome";
+
+    function refresh(repair = false) {
+      const paired = settings.pairs[picker.value];
+      const error = settings.errors[picker.value];
+      const ready = paired && !error && !repair;
+      id.value = paired || "";
+      status.textContent = error ? "需要修复" : paired ? "已配对" : "未配对";
+      $("pair-error").textContent = error || "";
+      $("extensions-url").textContent = picker.value.toLowerCase() + "://extensions/";
+      $("load-extension").textContent = picker.value === "Edge" ? "加载解压缩的扩展" : "加载已解压的扩展程序";
+      $("update-hint").textContent = "更新文件后，请在浏览器的扩展管理页重新加载 MD-Vault。";
+      $("unpair-browser").classList.toggle("hidden", !paired && !error);
+      $("pair-steps").classList.toggle("hidden", !!ready);
+      $("pair-ready").classList.toggle("hidden", !ready);
+      pairButton.classList.toggle("hidden", !!ready);
+      pairButton.textContent = paired || error ? "重新配对" : "配对此浏览器";
+      $("modal-body").scrollTop = 0;
+    }
+
+    async function save(remove) {
+      const requested = remove ? "" : id.value.trim();
+      if (!remove && !/^[a-p]{32}$/.test(requested)) {
+        id.focus();
+        return showToast("请从 MD-Vault 扩展复制完整的 32 位 ID", "error");
+      }
+      if (remove && !window.confirm("解除 " + picker.value + " 的扩展配对？")) return;
+      const result = await api().set_browser_pairing(picker.value, requested);
+      if (!picker.isConnected) return;
+      if (!result.ok) return showToast(result.error, "error");
+      settings = result;
+      refresh();
+      showToast(remove ? "已解除配对" : "已配对，请在扩展里点「测试连接」", "success");
+    }
+
+    async function copy(value, message) {
+      const result = await api().copy_to_clipboard(value, 0, false);
+      showToast(result.ok ? message : result.error, result.ok ? "success" : "error");
+    }
+
+    async function prepare(action) {
+      const result = await api().prepare_browser_extension(action === "open");
+      if (!picker.isConnected) return;
+      if (!result.ok) return showToast(result.error, "error");
+      if (action === "copy") await copy(result.folder, "已复制路径，请粘贴到浏览器的文件选择框");
+      if (action === "update") {
+        $("update-hint").textContent = "已更新文件。请到 " + $("extensions-url").textContent + " 点击 MD-Vault 的重新加载按钮。";
+      }
+    }
+
+    picker.addEventListener("change", () => refresh());
+    for (const button of [$("copy-manager"), $("copy-update-manager")]) {
+      button.addEventListener("click", () => copy($("extensions-url").textContent, "已复制，请粘贴到浏览器地址栏并回车"));
+    }
+    $("copy-folder").addEventListener("click", () => prepare("copy"));
+    $("prepare-extension").addEventListener("click", () => prepare("open"));
+    $("update-extension").addEventListener("click", () => prepare("update"));
+    $("repair-browser").addEventListener("click", () => refresh(true));
+    $("unpair-browser").addEventListener("click", () => save(true));
+    refresh();
+  }
+
+  function finishGlobalSearch(returnFocus) {
+    state.globalSearchActive = false;
+    api().finish_global_search(returnFocus);
+  }
+
+  window.onWindowHidden = function () {
+    closeSettingsPopover();
+    if ($("quick-query") || $("site-empty")) closeModal(false);
+    else if (state.globalSearchActive) finishGlobalSearch(false);
+    $("unlock-password").value = "";
+    $("field-password").type = "password";
+    if (state.revealedSecrets.size) {
+      state.revealedSecrets.clear();
+      if (state.mode === "view") renderRightPane();
+    }
+  };
+
+  window.onGlobalSearch = function () {
+    checkIdleAutoLock();
+    if (state.lockingInProgress || (!$("modal-overlay").classList.contains("hidden") && !$("quick-query"))) {
+      finishGlobalSearch(false);
+      return;
+    }
+    if (isWorkspaceUnlocked()) {
+      state.globalSearchActive = true;
+      if ($("quick-query")) $("quick-query").focus();
+      else openQuickSearch();
+    } else if (!$("unlock-form").classList.contains("hidden")) {
+      state.globalSearchActive = true;
+      $("unlock-password").focus();
+      showToast("解锁后继续全库查找，Esc 取消");
+    } else {
+      finishGlobalSearch(false);
+    }
+  };
+
+  function matchesSite(url, origin) {
+    // Limit site suggestions to a single HTTPS origin. Paths and queries never reach the extension.
+    if (!/^https:\/\//i.test(url) || /[\\\s]/.test(url)) return false;
+    try {
+      const parsed = new URL(url);
+      return !parsed.username && !parsed.password && parsed.origin === origin;
+    } catch {
+      return false;
+    }
+  }
+
+  window.onBrowserSearch = function (origin) {
+    checkIdleAutoLock();
+    if (!isWorkspaceUnlocked() || state.lockingInProgress || !$("modal-overlay").classList.contains("hidden")) {
+      return false;
+    }
+    openQuickSearch(origin);
+    return !!$("site-origin");
+  };
+
+  function openMissingSite(origin) {
+    const unlinked = state.entries.filter(entry => !entry.url);
+    openModal({
+      title: "本站还没有匹配的账号",
+      wide: true,
+      bodyHtml: `
+        <div id="site-origin">当前站点 <bdi dir="ltr">${escapeHtml(origin)}</bdi></div>
+        <div id="site-empty">
+          <p>「登录网址」须使用 HTTPS，域名和端口都要一致。子域名也要相同。</p>
+          <p>请先核对上方站点。预填的网址只有在你点击保存后才会写入密码库。</p>
+          ${unlinked.length ? `
+            <details>
+              <summary>给已有账号补填网址</summary>
+              <div class="browser-row">
+                <select id="site-entry" aria-label="选择还没有登录网址的账号">
+                  <option value="">选择还没有登录网址的账号</option>
+                </select>
+                <button class="btn btn-ghost" type="button" id="site-link" disabled>预填网址</button>
+              </div>
+            </details>` : ""}
+        </div>`,
+      footerButtons: [
+        { label: "关闭", onClick: closeModal },
+        { label: "新建本站账号", className: "btn-primary", onClick: () => startEdit() },
+      ],
+    });
+
+    function startEdit(entryId) {
+      if (state.mode === "edit" && !window.confirm("这会放弃当前未保存的编辑，继续吗？")) return;
+      closeModal(false);
+      if (entryId) {
+        openEditorById(entryId, false, "field-url", origin);
+      } else {
+        openEditor();
+        $("field-url").value = origin;
+      }
+    }
+
+    if (unlinked.length) {
+      const picker = $("site-entry");
+      for (const entry of unlinked) {
+        const label = [entry.title, entry.username, entry.category].filter(Boolean).join(" · ");
+        picker.add(new Option(label, entry.id));
+      }
+      $("site-link").addEventListener("click", () => startEdit(picker.value));
+      picker.addEventListener("change", () => { $("site-link").disabled = !picker.value; });
+    }
+  }
+
+  function openQuickSearch(origin = "") {
     checkIdleAutoLock();
     if (!isWorkspaceUnlocked() || state.lockingInProgress || !$("modal-overlay").classList.contains("hidden")) return;
     closeSettingsPopover();
+    if (origin && !state.entries.some(entry => matchesSite(entry.url, origin))) {
+      return openMissingSite(origin);
+    }
+    const actions = [
+      { key: "Enter", label: "复制密码", available: e => e.has_password, run: e => api().copy_entry_secret(e.id, "password", 30) },
+      { key: "U", label: "复制账号", available: e => e.username, run: e => api().copy_to_clipboard(e.username, 30, true) },
+      { key: "T", label: "复制动态码", available: e => e.has_totp, run: e => api().copy_entry_totp(e.id, 30) },
+      { key: "O", label: "打开网站", available: e => e.url, run: e => api().open_external_url(e.url) },
+    ];
     openModal({
-      title: "全库查找",
+      title: origin ? "浏览器 · 本站查找" : "全库查找",
       wide: true,
       bodyHtml: `
+        ${origin ? `<div id="site-origin">仅匹配 <bdi dir="ltr">${escapeHtml(origin)}</bdi>
+          <div class="quick-hint">先核对站点，用 ↑ ↓ 选择账号，再点下方按钮复制。点击账号可打开详情。</div></div>` : ""}
         <input id="quick-query" type="text" autocomplete="off" spellcheck="false"
-          aria-label="全库查找" placeholder="输入标题、账号、分类、标签或备注，空格分隔关键词">
+          aria-label="${origin ? "本站查找" : "全库查找"}" placeholder="${origin ? "在本站账号中筛选" : "输入标题、账号、分类、标签或备注，空格分隔关键词"}">
         <div class="quick-hint"><span id="quick-count" aria-live="polite"></span> · ↑ ↓ 选择 · Enter 打开 · Esc 取消</div>
         <div id="quick-results"></div>`,
-      footerButtons: [{ label: "取消", onClick: closeModal }],
+      footerButtons: actions.map((action) => ({
+        label: action.label + "  " + shortcutLabel(action.key),
+        className: "quick-action btn-xs " + (action.key === "Enter" ? "btn-primary" : "btn-ghost"),
+        onClick: () => perform(action),
+      })),
     });
     const input = $("quick-query");
     const list = $("quick-results");
+    const buttons = $("modal-footer").querySelectorAll(".quick-action");
     let active = 0;
+    let matches = [];
+    let busy = false;
 
-    function choose(entry) {
-      if (state.mode === "edit" && !window.confirm("打开账号将放弃当前未保存的编辑，继续吗？")) return;
-      closeModal();
-      state.filterType = "all";
-      state.filterCategory = "";
-      state.filterTag = "";
-      clearSearch();
-      renderSidebar();
-      selectAccount(entry.id);
-      $("account-list").querySelector(".active").scrollIntoView({ block: "nearest" });
+    function syncActions() {
+      const entry = matches[active];
+      buttons.forEach((button, i) => {
+        button.disabled = busy || !entry || !actions[i].available(entry);
+      });
+    }
+
+    async function perform(action) {
+      checkIdleAutoLock();
+      const entry = matches[active];
+      if (busy || !entry || state.lockingInProgress || !action.available(entry)) return;
+      busy = true;
+      syncActions();
+      try {
+        const result = await action.run(entry);
+        if (!input.isConnected) return;
+        if (!result.ok) throw new Error(result.error);
+        rememberEntry(entry);
+        closeModal(action.key !== "O");
+        showToast(action.key === "O" ? "已打开网站" : "已复制，30 秒后自动清空", "success");
+      } catch (err) {
+        if (input.isConnected) showToast(err.message, "error");
+      } finally {
+        busy = false;
+        syncActions();
+      }
     }
 
     function render() {
       const terms = input.value.toLowerCase().split(/\s+/).filter(Boolean);
-      const matches = state.entries.filter((entry) => {
+      matches = state.entries.filter((entry) => {
+        if (origin && !matchesSite(entry.url, origin)) return false;
         const text = searchText(entry);
         return terms.every((term) => text.includes(term));
       });
+      const recent = new Map(state.recentIds.map((id, i) => [id, i]));
+      matches.sort((a, b) => (recent.get(a.id) ?? 10) - (recent.get(b.id) ?? 10));
       active = 0;
+      syncActions();
       list.replaceChildren();
       list.scrollTop = 0;
       $("quick-count").textContent = matches.length ? `${matches.length} 条记录` : "没有匹配的账号";
@@ -725,15 +1180,26 @@
           <div class="card-main">
             <div class="card-title">${escapeHtml(entry.title)}</div>
             <div class="card-username">${escapeHtml([entry.username, entry.platform, entry.category].filter(Boolean).join(" · "))}</div>
-          </div>`;
-        row.addEventListener("click", () => choose(entry));
+          </div>
+          ${recent.has(entry.id) ? '<span class="quick-hint">最近使用</span>' : ""}`;
+        row.addEventListener("click", () => openAccountFromModal(entry));
         list.appendChild(row);
       });
     }
 
     input.addEventListener("input", render);
     input.addEventListener("keydown", (ev) => {
-      if (ev.isComposing || !list.children.length) return;
+      if (ev.isComposing) return;
+      if ((isMac ? ev.metaKey : ev.ctrlKey) && !ev.shiftKey && !ev.altKey) {
+        const action = actions.find((a) => a.key.toLowerCase() === ev.key.toLowerCase());
+        if (action) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (!ev.repeat) perform(action);
+          return;
+        }
+      }
+      if (!list.children.length) return;
       if (ev.key === "Enter") {
         ev.preventDefault();
         list.children[active].click();
@@ -743,11 +1209,165 @@
         const count = list.children.length;
         active = (active + (ev.key === "ArrowDown" ? 1 : -1) + count) % count;
         list.children[active].classList.add("active");
+        syncActions();
         list.children[active].scrollIntoView({ block: "nearest" });
       }
     });
     render();
     input.focus();
+  }
+
+  function openAccountFromModal(entry) {
+    if (state.mode === "edit" && !window.confirm("打开账号将放弃当前未保存的编辑，继续吗？")) return;
+    rememberEntry(entry);
+    closeModal(false);
+    state.filterType = "all";
+    state.filterCategory = "";
+    state.filterTag = "";
+    clearSearch();
+    renderSidebar();
+    selectAccount(entry.id);
+    $("account-list").querySelector(".active").scrollIntoView({ block: "nearest" });
+  }
+
+  function normalizePhone(text) {
+    return text.normalize("NFKC").replace(/[\s()‐‑–—-]/g, "");
+  }
+
+  function loginOption(entry) {
+    return (entry.platform || entry.title) + " · " + entry.username;
+  }
+
+  function providerKey(value) {
+    const key = value.trim().toLowerCase();
+    return /^[^\s@]+@[^\s@]+$/.test(key) ? key : "provider:" + key;
+  }
+
+  function collectBindings(entries) {
+    const contacts = new Map();
+    function add(entry, value, role, type = "email") {
+      const phone = type === "phone";
+      const normalized = phone ? normalizePhone(value) : value.trim().toLowerCase();
+      if (phone && !/^\+?\d+$/.test(normalized)) return;
+      if (type === "email" && !/^[^\s@]+@[^\s@]+$/.test(normalized)) return;
+      const key = type === "provider" ? providerKey(value) : normalized;
+      if (!contacts.has(key)) contacts.set(key, { key, value, phone, accounts: new Map() });
+      const accounts = contacts.get(key).accounts;
+      if (!accounts.has(entry.id)) accounts.set(entry.id, { entry, roles: [] });
+      accounts.get(entry.id).roles.push(role);
+    }
+    for (const entry of entries) {
+      add(entry, entry.username, "登录邮箱");
+      add(entry, entry.recovery_email, "辅助邮箱");
+      add(entry, entry.phone, "绑定手机", "phone");
+      if (entry.login_via) {
+        const via = entry.login_via;
+        add(entry, via, "第三方登录", "provider");
+        const mail = via.match(/ · ([^\s@]+@[^\s@]+)$/);
+        if (mail) add(entry, mail[1], "第三方登录");
+      }
+    }
+    for (const entry of entries) {
+      const via = loginOption(entry);
+      if (entry.username && contacts.has(providerKey(via))) add(entry, via, "登录来源", "provider");
+    }
+    return Array.from(contacts.values()).sort((a, b) => b.accounts.size - a.accounts.size);
+  }
+
+  function openBindings() {
+    checkIdleAutoLock();
+    if (!isWorkspaceUnlocked() || state.lockingInProgress) return;
+    closeSettingsPopover();
+    const contacts = collectBindings(state.entries);
+    openModal({
+      title: "换绑检查",
+      bodyHtml: `
+        <div id="bindings">
+          <div class="contact-pane">
+            <input id="contact-query" type="text" placeholder="查找邮箱、手机或登录平台" aria-label="查找邮箱、手机或登录平台" autocomplete="off" spellcheck="false">
+            <div id="contact-list"></div>
+          </div>
+          <div class="binding-pane">
+            <strong id="binding-title"></strong>
+            <p id="binding-progress" role="status"></p>
+            <div id="binding-list"></div>
+          </div>
+        </div>
+        <p class="binding-help">仅统计已登记的邮箱、手机和第三方登录。换绑需到相应平台操作，勾选进度在锁定或切换库时清空。</p>`,
+      footerButtons: [{ label: "完成", className: "btn-primary", onClick: closeModal }],
+    });
+    const query = $("contact-query");
+    const list = $("contact-list");
+    const details = $("binding-list");
+
+    function select(contact, button) {
+      state.selectedContact = contact.key;
+      list.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+      button.setAttribute("aria-pressed", "true");
+      $("binding-title").textContent = contact.value;
+      details.replaceChildren();
+      details.scrollTop = 0;
+      function updateProgress() {
+        const done = details.querySelectorAll("input:checked").length;
+        $("binding-progress").textContent = `关联 ${contact.accounts.size} 个账号 · 已处理 ${done} 个`;
+      }
+      for (const { entry, roles } of contact.accounts.values()) {
+        const checkId = JSON.stringify([contact.key, entry.id, roles]);
+        const row = document.createElement("div");
+        row.className = "field-row";
+        row.innerHTML = `
+          <label>
+            <input type="checkbox" aria-label="已处理 ${escapeHtml(entry.title)}">
+            <span class="card-main">
+              <span class="card-title">${escapeHtml(entry.title)}</span>
+              <span class="card-username">${escapeHtml([entry.category, entry.username].filter(Boolean).join(" · "))}</span>
+              <span class="binding-role">${roles.join(" · ")}</span>
+            </span>
+          </label>
+          <button type="button" class="btn btn-ghost btn-xs">查看账号</button>`;
+        const checkbox = row.querySelector("input");
+        checkbox.checked = state.checkedBindings.has(checkId);
+        checkbox.addEventListener("change", () => {
+          if (checkbox.checked) state.checkedBindings.add(checkId);
+          else state.checkedBindings.delete(checkId);
+          updateProgress();
+        });
+        row.querySelector("button").addEventListener("click", () => openAccountFromModal(entry));
+        details.appendChild(row);
+      }
+      updateProgress();
+    }
+
+    function renderContacts() {
+      const term = query.value.trim().toLowerCase();
+      const phoneTerm = normalizePhone(term);
+      const matches = contacts.filter(c => c.phone
+        ? (!term || (phoneTerm && c.key.includes(phoneTerm)))
+        : c.value.toLowerCase().includes(term));
+      list.replaceChildren();
+      if (!matches.length) {
+        details.replaceChildren();
+        $("binding-title").textContent = term ? "没有匹配的联系方式" : "暂无关联信息";
+        $("binding-progress").textContent = term ? "请更换搜索词。" : "请先在账号编辑页登记邮箱、手机号或第三方登录。";
+        return;
+      }
+      const selected = matches.find(c => c.key === state.selectedContact) || matches[0];
+      for (const contact of matches) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.title = contact.value;
+        button.setAttribute("aria-pressed", "false");
+        button.innerHTML = `<span class="nav-label">${escapeHtml(contact.value)}</span>
+          <span class="nav-count">${contact.accounts.size}</span>`;
+        button.addEventListener("click", () => select(contact, button));
+        list.appendChild(button);
+        if (contact === selected) select(contact, button);
+      }
+      list.querySelector('[aria-pressed="true"]').scrollIntoView({ block: "nearest" });
+    }
+    query.addEventListener("input", renderContacts);
+    renderContacts();
+    query.focus();
   }
 
   function clearSearch() {
@@ -756,15 +1376,44 @@
     $("btn-clear-search").classList.add("hidden");
   }
 
+  // Compare calendar days, including across daylight-saving changes.
+  function localDay() {
+    const now = new Date();
+    return Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  }
+
+  function expiryDays(value) {
+    if (!value) return Infinity;
+    const date = new Date(value + "T00:00:00Z");
+    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value) return NaN;
+    return (date.getTime() - state.today) / 86400000;
+  }
+
+  function needsReminder(entry) {
+    const days = expiryDays(entry.expires_on);
+    return days <= 30 || Number.isNaN(days);
+  }
+
+  function expiryStatus(entry) {
+    if (!needsReminder(entry)) return "";
+    const days = expiryDays(entry.expires_on);
+    const label = Number.isNaN(days) ? "请检查到期日期" : days < 0 ? `已过期 ${-days} 天`
+      : days === 0 ? "今天到期" : `还有 ${days} 天到期`;
+    return `<div class="expiry-status${days <= 0 ? " overdue" : ""}">${label}</div>`;
+  }
+
   function getFilteredEntries() {
     const q = state.searchQuery.trim().toLowerCase();
-    return state.entries.filter((entry) => {
+    const entries = state.entries.filter((entry) => {
+      if (state.filterType === "expiry" && !needsReminder(entry)) return false;
       if (state.filterType === "favorite" && !entry.favorite) return false;
       if (state.filterType === "category" && entry.category !== state.filterCategory) return false;
       if (state.filterTag && !(entry.tags || []).includes(state.filterTag)) return false;
 
       return !q || searchText(entry).includes(q);
     });
+    if (state.filterType === "expiry") entries.sort((a, b) => a.expires_on.localeCompare(b.expires_on));
+    return entries;
   }
 
   function renderWorkspace() {
@@ -789,6 +1438,9 @@
   function renderSidebar() {
     $("count-all").textContent = state.entries.length;
     $("count-fav").textContent = state.entries.filter((e) => e.favorite).length;
+    const due = state.entries.filter(needsReminder);
+    $("count-expiry").textContent = due.length;
+    $("count-expiry").classList.toggle("warn", due.length > 0);
     syncHealthSidebarBadge();
 
     document.querySelectorAll("#quick-nav-list .nav-item").forEach((li) => {
@@ -849,6 +1501,9 @@
     if (state.filterType === "category") {
       scopedEntries = state.entries.filter((e) => e.category === state.filterCategory);
       if (tagsTitleEl) tagsTitleEl.textContent = "当前分类标签";
+    } else if (state.filterType === "expiry") {
+      scopedEntries = due;
+      tagsTitleEl.textContent = "到期账号标签";
     } else if (state.filterType === "favorite") {
       scopedEntries = state.entries.filter((e) => e.favorite);
       if (tagsTitleEl) tagsTitleEl.textContent = "星标账号标签";
@@ -907,16 +1562,22 @@
     const filtered = getFilteredEntries();
     let label = "全部账号";
     if (state.filterType === "favorite") label = "⭐ 星标常用";
+    if (state.filterType === "expiry") label = "到期提醒";
     if (state.filterType === "health") label = "🛡 安全体检 · 全部账号";
     if (state.filterType === "category") label = `📁 ${state.filterCategory}`;
     if (state.filterTag) label += ` · #${state.filterTag}`;
     $("list-filter-label").textContent = label;
     $("list-result-count").textContent = `${filtered.length} 条记录`;
+    $("btn-batch").disabled = !filtered.length;
 
     const listEl = $("account-list");
     listEl.innerHTML = "";
 
     if (filtered.length === 0) {
+      if (state.filterType === "expiry" && !state.searchQuery && !state.filterTag) {
+        listEl.innerHTML = '<div class="list-empty-hint">暂无过期或 30 天内到期的凭据<br>可在编辑页设置到期日</div>';
+        return;
+      }
       listEl.innerHTML = `
         <div class="list-empty-hint">
           当前筛选下没有匹配的账号记录<br/>
@@ -943,6 +1604,7 @@
             ${entry.favorite ? '<span class="card-star">⭐</span>' : ""}
           </div>
           <div class="card-username">${escapeHtml(entry.username || entry.platform || entry.category)}</div>
+          ${expiryStatus(entry)}
           ${tagsHtml ? `<div class="card-tags">${tagsHtml}</div>` : ""}
         </div>
       `;
@@ -957,12 +1619,15 @@
     });
   }
 
-  async function openEditorById(entryId, isDuplicate = false, focusFieldId = "field-title") {
+  async function openEditorById(entryId, isDuplicate = false, focusFieldId = "field-title", suggestedUrl = "") {
+    const entries = state.entries;
     const res = await api().get_entry_for_edit(entryId);
+    if (state.lockingInProgress || state.entries !== entries) return;
     if (!res || !res.ok || !res.entry) {
       showToast((res && res.error) || "读取账号加密详情失败", "error");
       return;
     }
+    if (suggestedUrl && !res.entry.url) res.entry.url = suggestedUrl;
     openEditor(res.entry, isDuplicate, focusFieldId);
     if (isDuplicate) {
       showToast("已解密并复制当前账号内容，修改差异项后点击保存即可创建", "info");
@@ -975,7 +1640,8 @@
 
     if (forceRefresh || !state.healthReport) {
       healthEl.innerHTML = `<div style="padding:28px;color:var(--text-muted);font-size:13.5px">正在本地离线分析密码熵值、复用特征与 2FA 覆盖率...</div>`;
-      const res = await api().get_password_health_report(180);
+      const res = await sessionResult(api().get_password_health_report(180));
+      if (!res) return;
       if (!res || !res.ok || !res.report) {
         healthEl.innerHTML = `<div class="form-error">${escapeHtml(
           (res && res.error) || "密码安全体检失败"
@@ -1082,17 +1748,17 @@
 
     const staleHtml =
       (rpt.stale_entries || []).length === 0
-        ? `<div class="health-issue-row"><span style="font-size:12.5px;color:var(--success)">✅ 暂无超过 ${
+        ? `<div class="health-issue-row"><span style="font-size:12.5px;color:var(--success)">在已知改密时间的记录中，暂无达到 ${
             rpt.stale_threshold_days || 180
-          } 天未更新的密码记录</span></div>`
+          } 天的密码记录</span></div>`
         : (rpt.stale_entries || [])
             .map(
               (it) => `
               <div class="health-issue-row">
                 <div class="health-issue-main">
                   <div class="health-issue-title">${escapeHtml(it.title)}</div>
-                  <div class="health-issue-sub">距上次更新已 ${it.age_days} 天（${escapeHtml(
-                it.updated_at
+                  <div class="health-issue-sub">距上次改密已 ${it.age_days} 天（${escapeHtml(
+                it.password_changed_at
               )}）</div>
                 </div>
                 <div class="field-ops">
@@ -1153,7 +1819,7 @@
           <div class="health-stat-val" style="color:${
             sum.stale_count > 0 ? "var(--warning)" : "var(--success)"
           }">${sum.stale_count || 0}</div>
-          <div class="health-stat-label">超 180 天未更新</div>
+          <div class="health-stat-label">至少 ${rpt.stale_threshold_days} 天未改密</div>
         </div>
       </div>
 
@@ -1175,6 +1841,7 @@
       <div class="info-panel">
         <div class="info-panel-header"><span>⏳ 长期未轮换密码记录</span></div>
         ${staleHtml}
+        ${sum.unknown_password_age_count ? `<div class="notes-body">另有 ${sum.unknown_password_age_count} 个账号的改密时间未知，未计入长期未改密统计。</div>` : ""}
       </div>
     `;
 
@@ -1219,6 +1886,7 @@
       return;
     }
 
+    if (!editorEl.classList.contains("hidden")) clearEditorSecrets();
     editorEl.classList.add("hidden");
 
     if (state.filterType === "health") {
@@ -1251,7 +1919,8 @@
 
     const isPwdShown = state.revealedSecrets.has("password");
     const isTotpSeedShown = state.revealedSecrets.has("totp_secret");
-    const is2faShown = state.revealedSecrets.has("2fa");
+    const is2faShown = state.revealedSecrets.has("recovery_text");
+    const codeStatus = entry.recovery_code_used;
 
     const tagsRowHtml =
       entry.tags && entry.tags.length
@@ -1312,7 +1981,7 @@
       : "";
 
     const hasSecurity =
-      (entry.security_questions && entry.security_questions.length > 0) || hasTwoFa;
+      (entry.security_questions && entry.security_questions.length > 0) || hasTwoFa || codeStatus.length;
 
     let securityPanelHtml = "";
     if (hasSecurity) {
@@ -1350,18 +2019,34 @@
         ? `
           <div class="field-row">
             <div class="field-meta">
-              <div class="field-label">2FA 密钥 / 备用恢复码（AES-256-GCM 绑定上下文加密）</div>
+              <div class="field-label">其他双重认证信息</div>
               <div class="field-value mono selectable" style="white-space:pre-wrap">${
-                is2faShown ? escapeHtml(state.revealedSecrets.get("2fa")) : "••••-••••-••••-••••"
+                is2faShown ? escapeHtml(state.revealedSecrets.get("recovery_text")) : "••••-••••-••••-••••"
               }</div>
             </div>
             <div class="field-ops">
-              <button type="button" class="btn btn-ghost btn-xs reveal-trigger" data-field-key="2fa">${is2faShown ? "隐藏" : "显示"}</button>
-              <button type="button" class="btn btn-ghost btn-xs secret-copy-trigger" data-field-key="2fa">复制恢复码</button>
+              <button type="button" class="btn btn-ghost btn-xs reveal-trigger" data-field-key="recovery_text">${is2faShown ? "隐藏" : "显示"}</button>
+              <button type="button" class="btn btn-ghost btn-xs secret-copy-trigger" data-field-key="recovery_text">复制内容</button>
             </div>
           </div>
         `
         : "";
+
+      const codesHtml = codeStatus.map((used, index) => {
+        const key = `recovery:${index}`;
+        const shown = state.revealedSecrets.has(key);
+        return `<div class="field-row">
+          <div class="field-meta">
+            <div class="field-label">恢复码 ${index + 1} · ${used ? "已使用" : "可用"}</div>
+            <div class="field-value mono selectable">${shown ? escapeHtml(state.revealedSecrets.get(key)) : "••••-••••"}</div>
+          </div>
+          <div class="field-ops">
+            <button type="button" class="btn btn-ghost btn-xs reveal-trigger" data-field-key="${key}">${shown ? "隐藏" : "显示"}</button>
+            ${used ? "" : `<button type="button" class="btn btn-ghost btn-xs secret-copy-trigger" data-field-key="${key}">复制</button>`}
+            <button type="button" class="btn btn-ghost btn-xs mark-recovery" data-index="${index}">${used ? "撤销已用" : "标记已用"}</button>
+          </div>
+        </div>`;
+      }).join("");
 
       securityPanelHtml = `
         <div class="info-panel">
@@ -1370,9 +2055,25 @@
           </div>
           ${qaHtml}
           ${twoFaHtml}
+          ${codeStatus.length ? `<div class="info-panel-header" id="recovery-count">一次性恢复码 · 剩余 ${codeStatus.filter(used => !used).length} / ${codeStatus.length}</div>${codesHtml}` : ""}
         </div>
       `;
     }
+
+    const privateRows = entry.private_field_names.map((name) => {
+      const key = "private:" + name;
+      const shown = state.revealedSecrets.has(key);
+      return `<div class="field-row">
+        <div class="field-meta">
+          <div class="field-label">${escapeHtml(name)}</div>
+          <div class="field-value mono selectable" style="white-space:pre-wrap">${shown ? escapeHtml(state.revealedSecrets.get(key)) : "••••••••"}</div>
+        </div>
+        <div class="field-ops">
+          <button type="button" class="btn btn-ghost btn-xs reveal-trigger" data-field-key="${escapeHtml(key)}">${shown ? "隐藏" : "显示"}</button>
+          <button type="button" class="btn btn-ghost btn-xs secret-copy-trigger" data-field-key="${escapeHtml(key)}">复制</button>
+        </div>
+      </div>`;
+    }).join("");
 
     const notesPanelHtml = entry.notes
       ? `
@@ -1487,14 +2188,34 @@
               </div>`
             : ""
         }
+        ${entry.login_via ? `<div class="field-row">
+          <div class="field-meta">
+            <div class="field-label">第三方登录</div>
+            <div class="field-value selectable">${escapeHtml(entry.login_via)}</div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" id="view-provider">查看关联</button>
+        </div>` : ""}
+        ${entry.expires_on ? `<div class="field-row">
+          <div class="field-meta">
+            <div class="field-label">凭据到期日</div>
+            <div class="field-value selectable">${escapeHtml(entry.expires_on)}</div>
+            ${expiryStatus(entry)}
+          </div>
+        </div>` : ""}
         ${customRowsHtml}
       </div>
 
       ${securityPanelHtml}
+      ${privateRows ? `<div class="info-panel">
+        <div class="info-panel-header"><span>🔒 私密字段</span></div>
+        ${privateRows}
+      </div>` : ""}
       ${notesPanelHtml}
 
       <div class="detail-footer-meta">
+        <button type="button" class="link-btn" id="btn-detail-history">查看账号历史</button><br>
         记录 ID: <code>${escapeHtml(entry.id)}</code> · 最后更新: ${escapeHtml(entry.updated_at || "-")}
+        ${hasPassword ? `<br>密码变更时间 · ${escapeHtml(entry.password_changed_at || "未知")}` : ""}
       </div>
     `;
 
@@ -1512,8 +2233,9 @@
     // Bind detail button actions
     $("btn-detail-fav").addEventListener("click", async () => {
       const doToggle = async (mode = "abort") => {
-        const res = await api().toggle_favorite(entry.id, mode);
-        if (res.conflict) return openConflictModal(doToggle);
+        const res = await sessionResult(api().toggle_favorite(entry.id, mode));
+        if (!res) return;
+        if (res.conflict) return openConflictModal(res, doToggle);
         if (res.ok) applyUnlockedState(res, entry.id);
         else showToast(res.error || "更新星标失败", "error");
       };
@@ -1523,13 +2245,19 @@
     $("btn-detail-duplicate").addEventListener("click", () => openEditorById(entry.id, true));
     $("btn-detail-edit").addEventListener("click", () => openEditorById(entry.id, false));
     $("btn-detail-delete").addEventListener("click", () => confirmDeleteEntry(entry));
+    $("btn-detail-history").addEventListener("click", () => openBackupHistoryModal(entry.id));
+    $("view-provider")?.addEventListener("click", () => {
+      state.selectedContact = providerKey(entry.login_via);
+      openBindings();
+    });
 
     const copyTotpBtn = $("btn-copy-totp");
     if (copyTotpBtn) {
       copyTotpBtn.addEventListener("click", async () => {
         const res = await api().copy_entry_totp(entry.id, 30);
         if (res && res.ok) {
-          showToast("6 位动态验证码已复制（已屏蔽剪贴板历史，30 秒后自动清空）", "success");
+          rememberEntry(entry);
+          showToast("动态验证码已复制（已屏蔽剪贴板历史，30 秒后自动清空）", "success");
         } else {
           showToast((res && res.error) || "复制动态码失败", "error");
         }
@@ -1541,6 +2269,7 @@
         const targetUrl = btn.getAttribute("data-url");
         const res = await api().open_external_url(targetUrl);
         if (res.ok) {
+          rememberEntry(entry);
           showToast("已在系统浏览器中打开链接", "info");
         } else {
           showToast(res.error || "无法打开该链接", "error");
@@ -1557,6 +2286,7 @@
           return;
         }
         const res = await api().reveal_entry_secret(entry.id, key);
+        if (!btn.isConnected || state.mode !== "view" || state.lockingInProgress) return;
         if (res && res.ok) {
           state.revealedSecrets.set(key, res.value || "");
           renderRightPane();
@@ -1566,11 +2296,24 @@
       });
     });
 
+    viewEl.querySelectorAll(".mark-recovery").forEach((btn) => {
+      const index = Number(btn.dataset.index);
+      const mark = async (mode = "abort") => {
+        const res = await sessionResult(api().mark_recovery_code(entry.id, index, !codeStatus[index], mode));
+        if (!res) return;
+        if (res.conflict) return openConflictModal(res, mark);
+        if (res.ok) applyUnlockedState(res, entry.id);
+        else showToast(res.error, "error");
+      };
+      btn.addEventListener("click", () => mark());
+    });
+
     viewEl.querySelectorAll(".secret-copy-trigger").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const key = btn.getAttribute("data-field-key");
         const res = await api().copy_entry_secret(entry.id, key, 30);
         if (res && res.ok) {
+          rememberEntry(entry);
           showToast("敏感凭据已直接从后端复制（不经前端缓存，30 秒后自动清空）", "success");
         } else {
           showToast((res && res.error) || "复制失败", "error");
@@ -1583,6 +2326,7 @@
         const val = btn.getAttribute("data-copy");
         const res = await api().copy_to_clipboard(val, 0, false);
         if (res.ok) {
+          rememberEntry(entry);
           showToast("已复制到剪贴板", "success");
         } else {
           showToast(res.error || "复制失败", "error");
@@ -1617,6 +2361,42 @@
     `;
     row.querySelector(".btn-remove-qa").addEventListener("click", () => row.remove());
     container.appendChild(row);
+  }
+
+  function applyPrivateTemplate() {
+    const picker = $("private-template");
+    const fields = {
+      api: ["API Key", "API Secret", "访问令牌"],
+      server: ["主机与端口", "SSH 私钥", "私钥口令"],
+      database: ["连接字符串", "数据库名", "访问凭据"],
+      license: ["授权码", "激活邮箱", "订单编号"],
+    }[picker.value];
+    if (!fields) return;
+    picker.value = "";
+    const existing = new Set(Array.from($("private-rows").querySelectorAll(".private-name"), el => el.value.trim()));
+    const missing = fields.filter(name => !existing.has(name));
+    if (!missing.length) return showToast("模板中的字段已全部添加", "info");
+    for (const name of missing) addPrivateRow(name, "", true);
+    $("private-rows").children[$("private-rows").children.length - missing.length].querySelector("textarea").focus();
+  }
+
+  function addPrivateRow(name = "", value = "", template = false) {
+    const row = document.createElement("div");
+    row.className = "qa-edit-row";
+    row.innerHTML = `
+      <input type="text" class="private-name" aria-label="私密字段名称" placeholder="名称，如 API Token" required autocomplete="off">
+      <textarea rows="2" class="private-value" aria-label="私密字段内容" placeholder="加密内容" required autocomplete="off" spellcheck="false"></textarea>
+      <button type="button" class="icon-btn" title="移除私密字段">✕</button>`;
+    row.querySelector("input").value = name;
+    const input = row.querySelector("textarea");
+    input.value = value;
+    if (template) {
+      input.required = false;
+      input.placeholder = "选填，空白项不保存";
+    }
+    row.querySelector("button").addEventListener("click", () => row.remove());
+    $("private-rows").appendChild(row);
+    if (!name) row.querySelector("input").focus();
   }
 
   function parseTagsInput() {
@@ -1678,8 +2458,9 @@
       delBtn.addEventListener("click", async (ev) => {
         ev.stopPropagation();
         const doDelTag = async (mode = "abort") => {
-          const res = await api().delete_saved_tag(currentCat, tag, mode);
-          if (res.conflict) return openConflictModal(doDelTag);
+          const res = await sessionResult(api().delete_saved_tag(currentCat, tag, mode));
+          if (!res) return;
+          if (res.conflict) return openConflictModal(res, doDelTag);
           if (res.ok) {
             state.savedTags = res.saved_tags || {};
             renderPresetTagsBar();
@@ -1699,6 +2480,7 @@
 
   function openEditor(entry = null, isDuplicate = false, focusFieldId = "field-title") {
     state.mode = "edit";
+    state.editorSession = Symbol();
     const hasSource = Boolean(entry);
     const isEdit = hasSource && !isDuplicate;
     $("editor-heading").textContent = isDuplicate
@@ -1730,9 +2512,26 @@
     $("field-password").type = "password";
     $("field-phone").value = hasSource ? entry.phone || "" : "";
     $("field-recovery-email").value = hasSource ? entry.recovery_email || "" : "";
+    $("field-login-via").value = hasSource ? entry.login_via : "";
+    const options = new Set(["Google", "Apple", "GitHub", "Microsoft", "微信", "QQ"]);
+    for (const other of state.entries) {
+      if (other.login_via) options.add(other.login_via);
+      if (other.id !== entry?.id && other.username) options.add(loginOption(other));
+    }
+    $("login-options").replaceChildren(...Array.from(options, value => new Option(value, value)));
+    const date = hasSource ? entry.expires_on : "";
+    $("field-expires").type = Number.isNaN(expiryDays(date)) ? "text" : "date";
+    $("field-expires").value = date;
     $("field-url").value = hasSource ? entry.url || "" : "";
     $("field-2fa").value = hasSource ? entry.two_fa_recovery || entry.totp_secret || "" : "";
     $("field-notes").value = hasSource ? entry.notes || "" : "";
+    $("private-upgrade").classList.toggle("hidden", state.vaultVersion >= 3);
+    $("private-rows").replaceChildren();
+    const fields = hasSource ? entry.private_fields : {};
+    $("field-private-notes").value = fields["私密备注"] || "";
+    for (const [name, value] of Object.entries(fields)) {
+      if (name !== "私密备注") addPrivateRow(name, value);
+    }
     $("inline-pwgen-box").classList.add("hidden");
 
     const qaContainer = $("qa-rows-container");
@@ -1776,13 +2575,23 @@
         </p>
         <div class="risk-list">${itemsHtml}</div>
         <p style="font-size:12.5px;color:var(--text-secondary);line-height:1.55">
-          建议将密码、私钥、助记词或恢复密钥移入上方的「<strong>登录密码</strong>」或「<strong>2FA 密钥 / 备用恢复码</strong>」字段（落盘自动执行 AES-256-GCM 加密）。
+          可以将整段内容移到「私密备注」，检查后再保存。
         </p>
       `,
       footerButtons: [
         {
-          label: "返回修改备注（推荐）",
+          label: "移到私密备注",
           className: "btn-primary",
+          onClick: () => {
+            const notes = $("field-private-notes");
+            notes.value = [notes.value, $("field-notes").value].filter(Boolean).join("\n\n");
+            $("field-notes").value = "";
+            closeModal();
+            notes.focus();
+          },
+        },
+        {
+          label: "返回修改",
           onClick: closeModal,
         },
         {
@@ -1806,8 +2615,24 @@
       if (q || a) qaRows.push({ question: q, answer: a });
     });
 
+    const privateFields = new Map();
+    for (const row of $("private-rows").children) {
+      const name = row.querySelector("input").value.trim();
+      const value = row.querySelector("textarea");
+      if (!value.required && !value.value) continue;
+      if (!name || name === "私密备注" || privateFields.has(name)) {
+        showToast("请使用不重复的字段名，「私密备注」为保留名称", "error");
+        row.querySelector("input").focus();
+        return;
+      }
+      privateFields.set(name, value.value);
+    }
+    const privateNotes = $("field-private-notes").value;
+    if (privateNotes) privateFields.set("私密备注", privateNotes);
+
     const payload = {
       id: $("field-id").value.trim(),
+      private_fields: Object.fromEntries(privateFields),
       category: $("field-category").value.trim(),
       platform: $("field-platform").value.trim(),
       title: $("field-title").value.trim(),
@@ -1818,6 +2643,8 @@
       totp_secret: "",
       phone: $("field-phone").value.trim(),
       recovery_email: $("field-recovery-email").value.trim(),
+      login_via: $("field-login-via").value.trim(),
+      expires_on: $("field-expires").value,
       url: $("field-url").value.trim(),
       security_questions: qaRows,
       two_fa_recovery: $("field-2fa").value.trim(),
@@ -1826,20 +2653,21 @@
     };
 
     const doSave = async (mode = "abort", allowRiskyNotes = false) => {
-      const res = await api().save_entry(payload, mode, allowRiskyNotes);
+      const res = await sessionResult(api().save_entry(payload, mode, allowRiskyNotes));
+      if (!res) return;
       if (res.notes_warning) {
         return openNotesRiskModal(res.risks, () => doSave(mode, true));
       }
       if (res.conflict) {
-        return openConflictModal((resolvedMode) => doSave(resolvedMode, allowRiskyNotes));
+        return openConflictModal(res, (resolvedMode) => doSave(resolvedMode, allowRiskyNotes));
       }
       if (!res.ok) {
         showToast(res.error || "保存失败", "error");
         return;
       }
       showToast(
-        mode === "merge"
-          ? "已智能合并外部改动并加密保存至本地 .md 文件"
+        mode === "merge" || typeof mode === "object"
+          ? "已合并选定的修改并加密保存至本地 .md 文件"
           : "已加密保存并更新至本地 .md 文件",
         "success"
       );
@@ -1863,8 +2691,9 @@
           onClick: async () => {
             closeModal();
             const doDelete = async (mode = "abort") => {
-              const res = await api().delete_entry(entry.id, mode);
-              if (res.conflict) return openConflictModal(doDelete);
+              const res = await sessionResult(api().delete_entry(entry.id, mode));
+              if (!res) return;
+              if (res.conflict) return openConflictModal(res, doDelete);
               if (res.ok) {
                 showToast("账号记录已删除", "info");
                 state.selectedId = null;
@@ -1899,8 +2728,9 @@
             const name = $("modal-cat-name").value.trim();
             if (!name) return showToast("请输入分类名称", "error");
             const doAddCat = async (mode = "abort") => {
-              const res = await api().add_category(name, mode);
-              if (res.conflict) return openConflictModal(doAddCat);
+              const res = await sessionResult(api().add_category(name, mode));
+              if (!res) return;
+              if (res.conflict) return openConflictModal(res, doAddCat);
               if (!res.ok) return showToast(res.error, "error");
               closeModal();
               showToast(`已添加分类「${name}」`, "success");
@@ -1940,8 +2770,9 @@
             const newName = $("modal-rename-cat").value.trim();
             if (!newName) return showToast("分类名称不能为空", "error");
             const doRename = async (mode = "abort") => {
-              const res = await api().rename_category(oldName, newName, mode);
-              if (res.conflict) return openConflictModal(doRename);
+              const res = await sessionResult(api().rename_category(oldName, newName, mode));
+              if (!res) return;
+              if (res.conflict) return openConflictModal(res, doRename);
               if (!res.ok) return showToast(res.error, "error");
               closeModal();
               if (state.filterType === "category" && state.filterCategory === oldName) {
@@ -1974,8 +2805,9 @@
           onClick: async () => {
             closeModal();
             const doDelCat = async (mode = "abort") => {
-              const res = await api().delete_category(catName, "未分类", mode);
-              if (res.conflict) return openConflictModal(doDelCat);
+              const res = await sessionResult(api().delete_category(catName, "未分类", mode));
+              if (!res) return;
+              if (res.conflict) return openConflictModal(res, doDelCat);
               if (res.ok) {
                 if (state.filterType === "category" && state.filterCategory === catName) {
                   state.filterType = "all";
@@ -2024,7 +2856,8 @@
           className: "btn-primary",
           onClick: async () => {
             const val = $("modal-pw-output").textContent;
-            await api().copy_to_clipboard(val, 30, true);
+            const result = await api().copy_to_clipboard(val, 30, true);
+            if (!result.ok) return showToast(result.error, "error");
             showToast("强密码已复制（已屏蔽剪贴板历史，30 秒后自动清空）", "success");
           },
         },
@@ -2032,6 +2865,7 @@
     });
 
     async function refreshModalPassword() {
+      const output = $("modal-pw-output");
       const len = parseInt($("modal-pw-len").value, 10);
       $("modal-pw-len-label").textContent = len;
       const res = await api().generate_random_password({
@@ -2042,7 +2876,7 @@
         use_symbols: $("m-pw-symbols").checked,
         exclude_ambiguous: $("m-pw-noamb").checked,
       });
-      if (res.ok) $("modal-pw-output").textContent = res.password;
+      if (res.ok && output.isConnected) output.textContent = res.password;
     }
 
     ["modal-pw-len", "m-pw-upper", "m-pw-lower", "m-pw-digits", "m-pw-symbols", "m-pw-noamb"].forEach(
@@ -2088,8 +2922,9 @@
             if (newP.length < 8) return showToast("新主密码长度至少需要 8 个字符", "error");
             if (newP !== cfmP) return showToast("两次输入的新主密码不一致", "error");
             const doRotate = async (mode = "abort") => {
-              const res = await api().change_master_password(oldP, newP, mode);
-              if (res.conflict) return openConflictModal(doRotate);
+              const res = await sessionResult(api().change_master_password(oldP, newP, mode));
+              if (!res) return;
+              if (res.conflict) return openConflictModal(res, doRotate);
               if (!res.ok) return showToast(res.error || "修改失败", "error");
               closeModal();
               showToast(res.warning || "主密码已更新，快捷解锁需重新开启", res.warning ? "error" : "success");
@@ -2117,7 +2952,8 @@
     button.textContent = "正在等待系统验证…";
     $("unlock-error").classList.add("hidden");
     try {
-      const res = await api().unlock_with_device();
+      const res = await sessionResult(api().unlock_with_device());
+      if (!res) return;
       if (!res.ok) throw new Error(res.error);
       $("unlock-password").value = "";
       applyUnlockedState(res);
@@ -2133,7 +2969,9 @@
 
   async function openDeviceSettings() {
     closeSettingsPopover();
-    const { quick_unlock: device } = await api().get_status();
+    const status = await sessionResult(api().get_status());
+    if (!status) return;
+    const device = status.quick_unlock;
     if (!isWorkspaceUnlocked()) return;
     const save = async (enabled) => {
       const field = $("device-password");
@@ -2237,107 +3075,351 @@
     });
   }
 
-  async function openBackupHistoryModal() {
+  async function openBackupHistoryModal(entryId = "") {
+    const title = entryId ? "账号历史版本" : "历史快照与误删恢复";
     openModal({
-      title: "🕘 分层历史快照与恢复",
-      wide: true,
-      bodyHtml: `<p style="font-size:13px;color:var(--text-muted)">正在读取 <code>.vault_backups</code> 历史快照列表...</p>`,
-      footerButtons: [{ label: "关闭", className: "btn-ghost", onClick: closeModal }],
+      title, wide: true,
+      bodyHtml: '<p id="backup-loading" class="quick-hint">正在读取历史快照…</p>',
+      footerButtons: [{ label: "关闭", onClick: closeModal }],
     });
-
-    const res = await api().list_backups();
-    if ($("modal-overlay").classList.contains("hidden")) return;
-
-    if (!res || !res.ok) {
-      openModal({
-        title: "🕘 分层历史快照与恢复",
-        wide: true,
-        bodyHtml: `<div class="form-error">${escapeHtml((res && res.error) || "读取快照列表失败")}</div>`,
-        footerButtons: [{ label: "关闭", className: "btn-ghost", onClick: closeModal }],
-      });
+    const loading = $("backup-loading");
+    const result = await api().list_backups(entryId);
+    if (!loading.isConnected) return;
+    if (!result.ok) {
+      loading.textContent = result.error;
       return;
     }
+    const list = document.createElement("div");
+    list.className = "backup-list";
+    loading.textContent = entryId
+      ? "仅显示此账号的不同版本。可单独恢复密码，也可恢复该账号的全部字段。"
+      : "选择快照预览差异。找回误删的账号时，无需回退整个密码库。";
+    if (!result.backups.length) loading.textContent = entryId ? "未找到该账号的其他版本。" : "当前密码库还没有快照。";
+    for (const item of result.backups) {
+      const row = document.createElement("div");
+      row.className = "backup-item";
+      const summary = item.error || (item.requires_password ? "需要历史主密码"
+        : item.fields ? item.fields.join("、") : `${item.entry_count} 条记录 · ${(item.size_bytes / 1024).toFixed(1)} KB`);
+      row.innerHTML = `
+        <div class="backup-item-main">
+          <div class="backup-item-time">${escapeHtml(item.created_at)}</div>
+          <div class="backup-item-sub">${escapeHtml(summary)}</div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs preview-snapshot">预览</button>`;
+      row.title = item.filename;
+      row.querySelector("button").disabled = !!item.error;
+      row.querySelector("button").addEventListener("click", () => previewSnapshot(item, entryId));
+      list.appendChild(row);
+    }
+    loading.after(list);
+  }
 
-    const backups = res.backups || [];
-    const listHtml =
-      backups.length === 0
-        ? `<div style="padding:18px;text-align:center;color:var(--text-muted);font-size:13px">当前暂无历史快照（每次修改保存时将自动生成分层备份）</div>`
-        : `<div class="backup-list">${backups
-            .map((b) => {
-              const kb = Math.max(0.1, (Number(b.size_bytes) || 0) / 1024).toFixed(1);
-              const cntText =
-                typeof b.entry_count === "number" ? `${b.entry_count} 条记录 · ` : "";
-              return `
-                <div class="backup-item">
-                  <div class="backup-item-main">
-                    <div class="backup-item-time">${escapeHtml(b.created_at)}</div>
-                    <div class="backup-item-sub">${cntText}${kb} KB · ${escapeHtml(b.filename)}</div>
-                  </div>
-                  <button type="button" class="btn btn-ghost btn-xs btn-restore-snap" data-fn="${escapeHtml(
-                    b.filename
-                  )}" data-time="${escapeHtml(b.created_at)}">恢复此版本</button>
-                </div>
-              `;
-            })
-            .join("")}</div>`;
-
+  async function previewSnapshot(item, entryId, password = "") {
+    const back = { label: "返回列表", onClick: () => openBackupHistoryModal(entryId) };
     openModal({
-      title: "🕘 分层历史快照与恢复",
-      wide: true,
-      bodyHtml: `
-        <p style="font-size:12.5px;color:var(--text-secondary);line-height:1.55">
-          系统采用分层保留策略（自动保留最近 10 次修改 + 24 小时每小时 + 30 天每日 + 12 周每周快照）。恢复任意历史版本前，会自动将当前文件备份一份，确保随时可逆。
-        </p>
-        ${listHtml}
-      `,
-      footerButtons: [{ label: "关闭", className: "btn-ghost", onClick: closeModal }],
+      title: "检查历史快照", wide: true,
+      bodyHtml: '<p class="quick-hint" id="snapshot-status">正在验证快照…</p>',
+      footerButtons: [back],
     });
-
-    document.querySelectorAll(".btn-restore-snap").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const fn = btn.getAttribute("data-fn");
-        const snapTime = btn.getAttribute("data-time");
-        openModal({
-          title: "确认恢复历史快照",
-          bodyHtml: `
-            <p style="font-size:13px;line-height:1.65">
-              确定要将当前密码库恢复至 <strong>${escapeHtml(snapTime)}</strong> 的快照版本吗？<br/>
-              <span style="font-size:12px;color:var(--text-muted)">恢复前系统会先将您当前的 .md 文件自动存入 .vault_backups 快照中，不会丢失现有数据。</span>
-            </p>
-          `,
-          footerButtons: [
-            {
-              label: "返回列表",
-              className: "btn-ghost",
-              onClick: () => openBackupHistoryModal(),
-            },
-            {
-              label: "确认恢复",
-              className: "btn-primary",
-              onClick: async () => {
-                const r = await api().restore_backup(fn);
-                closeModal();
-                if (!r || !r.ok) {
-                  showToast((r && r.error) || "恢复快照失败", "error");
-                  return;
-                }
-                if (r.requires_unlock) {
-                  stopTotpTimer();
-                  state.entries = [];
-                  state.revealedSecrets.clear();
-                  state.healthReport = null;
-                  renderAuthStatus(r);
-                  showToast("历史快照已恢复，该快照使用历史主密码加密，请重新输入主密码解锁", "info");
-                } else {
-                  showToast(`已成功恢复至 ${snapTime} 的快照版本`, "success");
-                  applyUnlockedState(r);
-                }
-              },
-            },
-          ],
-        });
+    const status = $("snapshot-status");
+    const result = await api().preview_backup(item.filename, password);
+    if (!status.isConnected) return;
+    if (!result.ok) {
+      if (!result.requires_backup_password) {
+        status.textContent = result.error;
+        return;
+      }
+      const submit = () => {
+        const input = $("snapshot-password");
+        const old = input.value;
+        input.value = "";
+        if (old) previewSnapshot(item, entryId, old);
+      };
+      openModal({
+        title: "验证历史主密码",
+        bodyHtml: `<label for="snapshot-password">${escapeHtml(result.error)}</label>
+          <input type="password" autocomplete="off" id="snapshot-password">
+          <p class="quick-hint">仅用于解锁这份快照。恢复后仍使用当前主密码。</p>`,
+        footerButtons: [back, { label: "验证并预览", className: "btn-primary", onClick: submit }],
       });
+      $("snapshot-password").addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" && !ev.isComposing) submit();
+      });
+      $("snapshot-password").focus();
+      return;
+    }
+    showSnapshotChanges(item, result, entryId);
+  }
+
+  function showSnapshotChanges(item, preview, entryId) {
+    const changes = preview.changes.filter(change => !entryId || change.id === entryId);
+    const footerButtons = [{ label: "返回列表", onClick: () => openBackupHistoryModal(entryId) }];
+    if (!entryId) {
+      footerButtons.push({ label: "恢复整个密码库…", className: "btn-danger-ghost", onClick: () => confirmRestore() });
+    }
+    openModal({
+      title: `快照预览 · ${item.created_at}`, wide: true,
+      bodyHtml: `<p class="quick-hint">${escapeHtml(preview.vault_name)} · 共 ${preview.entry_count} 条账号记录。仅列出差异，敏感内容不显示。</p>
+        <input id="snapshot-query" type="text" placeholder="查找账号、分类或变更字段" aria-label="搜索快照差异" autocomplete="off">
+        <div class="backup-list" id="snapshot-changes"></div>`,
+      footerButtons,
     });
+    const list = $("snapshot-changes");
+    const query = $("snapshot-query");
+    function render() {
+      list.replaceChildren();
+      for (const change of changes) {
+        const summary = change.kind === "deleted" ? "当前库已删除" : change.kind === "current_only"
+          ? "仅当前库存在，整库恢复将移除" : change.fields.join("、");
+        if (![change.title, change.category, summary].join(" ").toLowerCase().includes(query.value.toLowerCase().trim())) continue;
+        const row = document.createElement("div");
+        row.className = "backup-item";
+        row.innerHTML = `<div class="backup-item-main">
+          <div class="backup-item-time">${escapeHtml(change.title)}</div>
+          <div class="backup-item-sub">${escapeHtml(change.category)} · ${escapeHtml(summary)}</div>
+        </div>`;
+        if (change.kind !== "current_only") {
+          if (change.can_restore_password) {
+            const password = document.createElement("button");
+            password.className = "btn btn-ghost btn-xs restore-password";
+            password.textContent = "只恢复密码";
+            password.addEventListener("click", () => confirmRestore(change, true));
+            row.appendChild(password);
+          }
+          const restore = document.createElement("button");
+          restore.className = "btn btn-primary btn-xs restore-entry";
+          restore.textContent = change.kind === "deleted" ? "找回账号" : "恢复此账号";
+          restore.addEventListener("click", () => confirmRestore(change));
+          row.appendChild(restore);
+        }
+        list.appendChild(row);
+      }
+      if (!list.children.length) list.textContent = query.value ? "未找到匹配的差异。" : "账号内容与当前版本一致。";
+    }
+    query.addEventListener("input", render);
+    render();
+
+    function confirmRestore(change, passwordOnly = false) {
+      const action = !change ? "恢复整个密码库" : passwordOnly ? "只恢复登录密码" : "恢复单个账号";
+      const scope = !change ? "分类、标签和全部账号都将替换为快照版本。"
+        : passwordOnly ? "该账号的其他字段和所有其他账号都将保留。" : "其他账号及其最新修改都将保留。";
+      openModal({
+        title: action,
+        bodyHtml: `<p id="restore-confirm">${escapeHtml(change ? change.title : preview.vault_name)} · ${escapeHtml(item.created_at)}</p>
+          <p class="binding-help">${scope}写入前会备份当前文件，主密码保持不变。${state.mode === "edit" ? "未保存的编辑将丢失。" : ""}</p>`,
+        footerButtons: [
+          { label: "取消", onClick: () => showSnapshotChanges(item, preview, entryId) },
+          { label: "确认恢复", className: change ? "btn-primary" : "btn-danger", onClick: async () => {
+            const panel = $("restore-confirm");
+            const entries = state.entries;
+            const submit = $("modal-footer").lastElementChild;
+            submit.disabled = true;
+            const result = await api().restore_backup(item.filename, change ? change.id : "", passwordOnly, preview.preview_id);
+            if (state.lockingInProgress || state.entries !== entries) return;
+            if (!result.ok) {
+              showToast(result.error, "error");
+              if (panel.isConnected) openBackupHistoryModal(entryId);
+              return;
+            }
+            closeModal();
+            state.filterType = "all";
+            state.filterCategory = state.filterTag = "";
+            clearSearch();
+            applyUnlockedState(result, result.saved_id);
+            showToast("已恢复，仍使用当前主密码", "success");
+          } },
+        ],
+      });
+    }
+  }
+
+  function openBatchEdit() {
+    const entries = state.entries;
+    const visible = getFilteredEntries();
+    const categoryOptions = state.categories.map(c =>
+      `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
+    const selected = new Set();
+    openModal({
+      title: "批量整理账号", wide: true,
+      bodyHtml: `
+        <div class="selection-tools">
+          <button type="button" class="link-btn" id="batch-all">全选筛选结果（${visible.length}）</button>
+          <button type="button" class="link-btn" id="batch-none">清空选择</button>
+        </div>
+        <div class="selection-list" id="batch-rows"></div>
+        <div class="selection-tools"><label for="batch-category">目标分类</label>
+          <select id="batch-category"><option value="">保持原分类</option>${categoryOptions}</select></div>
+        <div class="form-grid-2">
+          <div class="form-group"><label for="batch-add">添加标签</label>
+            <input id="batch-add" type="text" placeholder="用逗号分隔" autocomplete="off"></div>
+          <div class="form-group"><label for="batch-remove">从选中账号移除标签</label>
+            <input id="batch-remove" type="text" placeholder="用逗号分隔" autocomplete="off"></div>
+        </div>
+        <p class="binding-help">仅修改勾选账号的分类和标签，保存前自动生成一份历史快照。</p>`,
+      footerButtons: [
+        { label: "取消", onClick: closeModal },
+        { label: "保存修改", className: "btn-primary", onClick: submit },
+      ],
+    });
+    const list = $("batch-rows");
+    const save = $("modal-footer").lastElementChild;
+    const boxes = [];
+    function sync() {
+      save.disabled = !selected.size;
+      save.textContent = `保存修改（${selected.size}）`;
+    }
+    for (const entry of visible) {
+      const row = document.createElement("label");
+      row.innerHTML = `<input type="checkbox">
+        <span class="card-main"><strong>${escapeHtml(entry.title)}</strong>
+          <span class="backup-item-sub">${escapeHtml([entry.username, entry.category, ...entry.tags].filter(Boolean).join(" · "))}</span>
+        </span>`;
+      const box = row.querySelector("input");
+      box.onchange = () => {
+        if (box.checked) selected.add(entry.id);
+        else selected.delete(entry.id);
+        sync();
+      };
+      boxes.push(box);
+      list.appendChild(row);
+    }
+    $("batch-all").onclick = () => {
+      visible.forEach((entry, i) => { selected.add(entry.id); boxes[i].checked = true; });
+      sync();
+    };
+    $("batch-none").onclick = () => { selected.clear(); boxes.forEach(box => box.checked = false); sync(); };
+    sync();
+
+    function submit() {
+      if (state.mode === "edit" && !window.confirm("整理账号会放弃当前未保存的编辑，继续吗？")) return;
+      const ids = [...selected];
+      const category = $("batch-category").value;
+      const parse = id => $(id).value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+      const add = parse("batch-add");
+      const remove = parse("batch-remove");
+      const commit = async (mode = "abort") => {
+        save.disabled = true;
+        const result = await api().batch_update_entries(ids, category, add, remove, mode);
+        save.disabled = false;
+        if (state.entries !== entries || state.lockingInProgress) return;
+        if (result.conflict) return openConflictModal(result, commit);
+        if (!result.ok) return showToast(result.error, "error");
+        closeModal();
+        state.filterType = category ? "category" : "all";
+        state.filterCategory = category;
+        state.filterTag = "";
+        clearSearch();
+        applyUnlockedState(result, ids[0]);
+        showToast(`已整理 ${result.changed_count} 个账号`, "success");
+      };
+      commit();
+    }
+  }
+
+  function showImportPreview(preview) {
+    const rows = preview.rows;
+    const fresh = rows.filter(row => row.kind === "new");
+    const conflicts = rows.filter(row => row.kind === "conflict");
+    const selected = new Set(fresh.map(row => row.id));
+    const entries = state.entries;
+    openModal({
+      title: "确认导入 · " + preview.detected_source, wide: true,
+      bodyHtml: `<div id="csv-preview">
+        <p class="selection-summary">新增 ${fresh.length} · 疑似重复 ${conflicts.length} · 完全重复 ${preview.skipped_duplicates} · 空行 ${preview.skipped_empty}</p>
+        <p class="binding-help">疑似重复项默认跳过，勾选后将另存为新账号。完全重复项不再导入。</p>
+        <div class="selection-tools">
+          <input type="text" id="csv-filter" placeholder="查找名称或账号" aria-label="筛选导入记录" autocomplete="off">
+          <select id="csv-kind" aria-label="按导入状态筛选">
+            <option value="">全部记录</option><option value="new">新增</option>
+            <option value="conflict">疑似重复</option><option value="duplicate">完全重复</option>
+          </select>
+          <button type="button" class="link-btn" id="csv-only-new">只选新增</button>
+          <button type="button" class="link-btn" id="csv-none">清空选择</button>
+        </div>
+        <div class="selection-list" id="csv-rows"></div>
+        <div class="selection-tools" id="csv-navigation">
+          <button type="button" class="link-btn" id="csv-prev">上一页</button>
+          <span id="csv-page"></span><button type="button" class="link-btn" id="csv-next">下一页</button>
+        </div>
+        <p class="binding-help" id="csv-warning" role="status"></p>
+      </div>`,
+      footerButtons: [
+        { label: "取消", onClick: closeModal },
+        { label: "导入", className: "btn-primary", onClick: () => {
+          if (state.mode === "edit" && !window.confirm("导入会放弃当前未保存的编辑，继续吗？")) return;
+          const ids = [...selected];
+          const commit = async (mode = "abort") => {
+            const submit = $("modal-footer").lastElementChild;
+            if (submit) submit.disabled = true;
+            const result = await api().confirm_csv_import(preview.preview_id, ids, mode);
+            if (submit) submit.disabled = false;
+            if (state.entries !== entries || state.lockingInProgress) return;
+            if (result.conflict) return openConflictModal(result, commit);
+            if (!result.ok) return showToast(result.error, "error");
+            closeModal();
+            state.filterType = "all";
+            state.filterCategory = state.filterTag = "";
+            clearSearch();
+            applyUnlockedState(result, ids[0]);
+            showToast(`已导入 ${result.imported_count} 条账号，${result.protected_notes} 条备注已移入私密备注`, "success");
+          };
+          commit();
+        } },
+      ],
+    });
+    $("csv-preview").dataset.previewId = preview.preview_id;
+    const list = $("csv-rows");
+    const submit = $("modal-footer").lastElementChild;
+    const pageSize = 50;
+    let page = 0;
+    function updateSummary() {
+      submit.disabled = !selected.size;
+      submit.textContent = `导入选中项（${selected.size}）`;
+      const upgrade = state.vaultVersion < 3 && rows.some(r => selected.has(r.id) && r.has_private_fields);
+      $("csv-warning").textContent = upgrade
+        ? "选中项包含私密内容，保存将升级密码库。请先升级其他设备，已发布的 v0.4.0 无法解锁新版库。"
+        : "只写入勾选的记录。请在导入完成后妥善处理原始明文 CSV。";
+    }
+    function render() {
+      const term = $("csv-filter").value.trim().toLowerCase();
+      const kind = $("csv-kind").value;
+      const visible = rows.filter(row => (!kind || row.kind === kind)
+        && [row.title, row.username].join(" ").toLowerCase().includes(term));
+      list.replaceChildren();
+      list.scrollTop = 0;
+      for (const row of visible.slice(page * pageSize, (page + 1) * pageSize)) {
+        const label = document.createElement("label");
+        const stateLabel = { new: "新增", duplicate: "完全重复", conflict: "疑似重复" }[row.kind];
+        const description = [row.category, row.username, row.protected_notes ? "敏感备注将加密" : "",
+          row.different.length ? "差异 · " + row.different.join("、") : ""].filter(Boolean).join(" · ");
+        label.innerHTML = `<input type="checkbox">
+          <span class="card-main"><strong>${escapeHtml(row.title)}</strong>
+            <span class="backup-item-sub">${escapeHtml(description)}</span></span>
+          <span class="row-status ${row.kind}">${stateLabel}</span>`;
+        const check = label.querySelector("input");
+        check.checked = selected.has(row.id);
+        check.disabled = row.kind === "duplicate";
+        check.onchange = () => {
+          if (check.checked) selected.add(row.id);
+          else selected.delete(row.id);
+          updateSummary();
+        };
+        list.appendChild(label);
+      }
+      if (!visible.length) list.textContent = "没有匹配的记录";
+      const pages = Math.ceil(visible.length / pageSize);
+      $("csv-navigation").classList.toggle("hidden", pages < 2);
+      $("csv-page").textContent = `${page + 1} / ${pages}`;
+      $("csv-prev").disabled = page === 0;
+      $("csv-next").disabled = page + 1 >= pages;
+      updateSummary();
+    }
+    $("csv-kind").onchange = $("csv-filter").oninput = () => { page = 0; render(); };
+    $("csv-prev").onclick = () => { page--; render(); };
+    $("csv-next").onclick = () => { page++; render(); };
+    $("csv-only-new").onclick = () => { selected.clear(); fresh.forEach(r => selected.add(r.id)); render(); };
+    $("csv-none").onclick = () => { selected.clear(); render(); };
+    render();
   }
 
   function openImportExportModal() {
@@ -2348,19 +3430,20 @@
         <div class="ie-section-card">
           <div class="ie-section-title">📥 从浏览器或其他密码管家导入 CSV</div>
           <p style="font-size:12.5px;color:var(--text-secondary);line-height:1.55;margin-bottom:10px">
-            自动识别 <strong>Chrome / Edge / Firefox / Bitwarden / 1Password</strong> 导出的 CSV 表头，自动跳过库内重复项，并将所有密码与 TOTP 种子使用当前主密码加密后持久化至 <code>.md</code>。
+            支持 Chrome、Edge、Firefox、Bitwarden、1Password 和 MD-Vault。疑似敏感的备注会整段转入加密的私密备注。
+            ${state.vaultVersion < 3 ? "导入私密内容将升级此库，v0.4.0 及更早版本无法再解锁。" : ""}
           </p>
           <div class="form-group" style="margin-bottom:10px">
             <label for="ie-import-cat">默认归入分类（若 CSV 自带文件夹/分组列则优先保留原分组）</label>
             <input type="text" id="ie-import-cat" value="外部导入" placeholder="例如：外部导入 / 浏览器迁入" />
           </div>
-          <button type="button" class="btn btn-primary btn-sm" id="btn-ie-do-import">选择 CSV 文件并加密导入...</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-ie-do-import">选择 CSV 并预览…</button>
         </div>
 
         <div class="ie-section-card" style="margin-bottom:0">
           <div class="ie-section-title">📤 导出当前密码库备份</div>
           <p style="font-size:12.5px;color:var(--text-secondary);line-height:1.55;margin-bottom:10px">
-            日常跨设备同步或冷备推荐导出「<strong>加密 Markdown (.md)</strong>」；如需迁移至其他软件，须再次验证主密码后方可导出「<strong>明文 CSV</strong>」（导出后请妥善粉碎明文文件）。
+            完整备份请使用加密 Markdown。<strong>明文 CSV 包含密码、动态码密钥、恢复码、密保答案和全部私密字段</strong>。导出需再次验证主密码。为保留原始内容未转义公式，请勿直接用表格软件打开。
           </p>
           <div style="margin-bottom:12px">
             <button type="button" class="btn btn-ghost btn-sm" id="btn-ie-export-md">🔒 导出加密 Markdown 备份 (.md)</button>
@@ -2378,27 +3461,14 @@
     });
 
     const importBtn = $("btn-ie-do-import");
-    if (importBtn) {
-      importBtn.addEventListener("click", async () => {
-        const defaultCat = ($("ie-import-cat").value || "外部导入").trim() || "外部导入";
-        const doImport = async (mode = "abort") => {
-          const res = await api().import_csv_file(defaultCat, mode);
-          if (!res || res.cancelled) return;
-          if (res.conflict) return openConflictModal(doImport);
-          if (!res.ok) {
-            showToast(res.error || "导入 CSV 失败", "error");
-            return;
-          }
-          closeModal();
-          showToast(
-            `成功从 ${res.detected_source || "CSV"} 加密导入 ${res.imported_count} 条账号（跳过重复 ${res.skipped_duplicates || 0} 条）`,
-            "success"
-          );
-          applyUnlockedState(res);
-        };
-        await doImport("abort");
-      });
-    }
+    importBtn.addEventListener("click", async () => {
+      importBtn.disabled = true;
+      const preview = await api().preview_csv_file($("ie-import-cat").value.trim() || "外部导入");
+      importBtn.disabled = false;
+      if (!importBtn.isConnected || preview.cancelled) return;
+      if (!preview.ok) return showToast(preview.error, "error");
+      showImportPreview(preview);
+    });
 
     const exportMdBtn = $("btn-ie-export-md");
     if (exportMdBtn) {
@@ -2439,44 +3509,48 @@
     }
   }
 
-  function openSwitchVaultModal() {
+  async function openSwitchVaultModal() {
+    async function switchTo(open) {
+      if (state.mode === "edit" && !window.confirm("切换密码库会放弃未保存的编辑，继续吗？")) return;
+      const result = await open();
+      if (result.cancelled) return;
+      if (!result.ok) return showToast(result.error, "error");
+      closeModal();
+      renderAuthStatus(result);
+    }
     openModal({
-      title: "📂 切换或新建 Markdown 密码库",
+      title: "切换密码库", wide: true,
       bodyHtml: `
-        <p style="font-size:13px;color:var(--text-secondary);line-height:1.6;margin-bottom:12px">
-          当前挂载路径：<br/>
-          <code style="word-break:break-all;color:var(--text-primary)">${escapeHtml(state.vaultPath)}</code>
-        </p>
-        <p style="font-size:12.5px;color:var(--text-muted);line-height:1.5">
-          您可以打开电脑上任意已有的 <code>.md</code> 密码库文件（例如存放在 iCloud / 坚果云 / OneDrive / Obsidian 目录中的同步文件），或指定一个新路径创建新库。
-        </p>
-      `,
+        <p class="selection-summary">当前密码库 · ${escapeHtml(state.vaultName)}</p>
+        <p class="backup-item-sub">${escapeHtml(state.vaultPath)}</p>
+        <p class="binding-help">切换时会锁定当前库。本机保留最近 5 条路径，移除记录不会删除文件。</p>
+        <div class="backup-list" id="recent-vaults"></div>`,
       footerButtons: [
-        { label: "取消", className: "btn-ghost", onClick: closeModal },
-        {
-          label: "新建 .md 库位置",
-          className: "btn-ghost",
-          onClick: async () => {
-            const res = await api().choose_new_vault_location();
-            if (res && res.ok) {
-              closeModal();
-              renderAuthStatus(res);
-            }
-          },
-        },
-        {
-          label: "打开已有 .md 文件",
-          className: "btn-primary",
-          onClick: async () => {
-            const res = await api().choose_existing_vault_file();
-            if (res && res.ok) {
-              closeModal();
-              renderAuthStatus(res);
-            }
-          },
-        },
+        { label: "取消", onClick: closeModal },
+        { label: "新建密码库", onClick: () => switchTo(() => api().choose_new_vault_location()) },
+        { label: "打开已有文件", className: "btn-primary", onClick: () => switchTo(() => api().choose_existing_vault_file()) },
       ],
     });
+    const list = $("recent-vaults");
+    function render(result) {
+      if (!list.isConnected) return;
+      if (!result.ok) return showToast(result.error, "error");
+      list.replaceChildren();
+      for (const path of result.paths) {
+        const row = document.createElement("div");
+        row.className = "backup-item";
+        row.innerHTML = `<div class="backup-item-main">
+          <div class="backup-item-time">${escapeHtml(path.split(/[\\/]/).pop())}</div>
+          <div class="backup-item-sub">${escapeHtml(path)}</div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs">切换</button>
+          <button type="button" class="link-btn">移除</button>`;
+        row.querySelector(".btn").onclick = () => switchTo(() => api().switch_recent_vault(path));
+        row.querySelector(".link-btn").onclick = async () => render(await api().forget_recent_vault(path));
+        list.appendChild(row);
+      }
+    }
+    render(await api().recent_vaults());
   }
 
   async function openUpdateModal(forceCheck = false) {
@@ -2680,12 +3754,14 @@
     // Auth file chooser actions
     $("btn-auth-open-existing").addEventListener("click", async () => {
       const res = await api().choose_existing_vault_file();
-      if (res && res.ok) renderAuthStatus(res);
+      if (res.ok) renderAuthStatus(res);
+      else if (!res.cancelled) showToast(res.error, "error");
     });
 
     $("btn-auth-choose-new").addEventListener("click", async () => {
       const res = await api().choose_new_vault_location();
-      if (res && res.ok) renderAuthStatus(res);
+      if (res.ok) renderAuthStatus(res);
+      else if (!res.cancelled) showToast(res.error, "error");
     });
 
     $("auth-vault-path").addEventListener("click", () => api().reveal_vault_in_explorer());
@@ -2706,7 +3782,8 @@
       $("btn-unlock-submit").disabled = true;
       $("btn-unlock-submit").textContent = "正在验证并解密...";
       try {
-        const res = await api().unlock_vault(pwd);
+        const res = await sessionResult(api().unlock_vault(pwd));
+        if (!res) return;
         if (!res.ok) {
           $("unlock-error").textContent = res.error || "解锁失败";
           $("unlock-error").classList.remove("hidden");
@@ -2755,7 +3832,8 @@
       $("btn-create-submit").disabled = true;
       $("btn-create-submit").textContent = "正在生成加密密钥并写入 .md...";
       try {
-        const res = await api().create_vault(p1, name, useTpl);
+        const res = await sessionResult(api().create_vault(p1, name, useTpl));
+        if (!res) return;
         if (!res.ok) {
           $("create-error").textContent = res.error || "创建失败";
           $("create-error").classList.remove("hidden");
@@ -2773,7 +3851,8 @@
     $("btn-reveal-md").addEventListener("click", () => api().reveal_vault_in_explorer());
 
     $("btn-sync-external").addEventListener("click", async () => {
-      const res = await api().reload_from_disk();
+      const res = await sessionResult(api().reload_from_disk());
+      if (!res) return;
       if (res.ok) {
         showToast("已从本地 .md 文件同步最新内容", "success");
         applyUnlockedState(res, state.selectedId);
@@ -2876,8 +3955,16 @@
       renderWorkspace();
     });
 
-    $("btn-quick-search").addEventListener("click", openQuickSearch);
+    $("btn-quick-search").addEventListener("click", () => openQuickSearch());
+    $("btn-browser-settings").addEventListener("click", openBrowserSettings);
     $("btn-quick-key").addEventListener("click", configureQuickKey);
+    $("btn-quit-app").addEventListener("click", () => {
+      if (state.mode === "edit" && !window.confirm("退出会放弃未保存的编辑，继续吗？")) return;
+      closeSettingsPopover();
+      api().quit_app();
+    });
+    $("btn-bindings").addEventListener("click", openBindings);
+    $("btn-batch").addEventListener("click", openBatchEdit);
 
     // Search Bar
     $("search-input").addEventListener("input", (ev) => {
@@ -2914,9 +4001,10 @@
         const doSaveQuickTags = async (mode = "abort") => {
           let lastRes = null;
           for (const t of tags) {
-            lastRes = await api().add_saved_tag(currentCat, t, mode);
+            lastRes = await sessionResult(api().add_saved_tag(currentCat, t, mode));
+            if (!lastRes) return;
             if (lastRes && lastRes.conflict) {
-              return openConflictModal(doSaveQuickTags);
+              return openConflictModal(lastRes, doSaveQuickTags);
             }
           }
           if (lastRes && lastRes.ok) {
@@ -2931,6 +4019,7 @@
 
     // Inline password generator in editor
     async function fillInlineGeneratedPassword() {
+      const editor = state.editorSession;
       const len = parseInt($("inline-pw-len").value, 10);
       $("inline-pw-len-val").textContent = len;
       const res = await api().generate_random_password({
@@ -2941,7 +4030,7 @@
         use_symbols: $("inline-pw-symbols").checked,
         exclude_ambiguous: $("inline-pw-noamb").checked,
       });
-      if (res.ok) {
+      if (res.ok && state.editorSession === editor) {
         $("field-password").value = res.password;
         $("field-password").type = "text";
       }
@@ -2960,12 +4049,20 @@
     });
     $("btn-inline-pw-refresh").addEventListener("click", fillInlineGeneratedPassword);
 
-    if ($("field-2fa")) {
-      $("field-2fa").addEventListener("input", () => updateEditorTotpPreview());
-    }
+    $("field-2fa").addEventListener("input", updateEditorTotpPreview);
+    $("field-2fa").addEventListener("paste", (event) => {
+      const image = Array.from(event.clipboardData.files).find(file => file.type.startsWith("image/"));
+      if (!image) return;
+      event.preventDefault();
+      importTotpQr(image);
+    });
+    $("btn-totp-qr").addEventListener("click", () => importTotpQr());
+    $("btn-recovery-codes").addEventListener("click", addRecoveryCodes);
 
     // Security QA helpers
     $("btn-add-qa-row").addEventListener("click", () => addQaRow("", ""));
+    $("btn-add-private").addEventListener("click", () => addPrivateRow());
+    $("private-template").addEventListener("change", applyPrivateTemplate);
     $("btn-fill-apple-qa").addEventListener("click", () => {
       const container = $("qa-rows-container");
       if (container.children.length === 0) {
@@ -2995,6 +4092,11 @@
       if (ev.isComposing) return;
       const isAppVisible = !$("app-workspace").classList.contains("hidden");
       if (ev.key === "Escape") {
+        if (!isAppVisible && state.globalSearchActive) {
+          $("unlock-password").value = "";
+          finishGlobalSearch(true);
+          return;
+        }
         if (!$("modal-overlay").classList.contains("hidden")) {
           closeModal();
           return;
@@ -3011,7 +4113,7 @@
         openQuickSearch();
         return;
       }
-      if (($("quick-query") || $("quick-record")) && (ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() !== "l") {
+      if (!$("modal-overlay").classList.contains("hidden") && (ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() !== "l") {
         if (["f", "n", "s"].includes(ev.key.toLowerCase())) ev.preventDefault();
         return;
       }
@@ -3051,29 +4153,17 @@
       checkIdleAutoLock();
     });
 
-    setInterval(checkIdleAutoLock, 5000);
+    setInterval(() => {
+      checkIdleAutoLock();
+      if (isWorkspaceUnlocked() && !state.lockingInProgress && state.today !== localDay()) {
+        state.today = localDay();
+        renderWorkspace();
+      }
+    }, 5000);
   }
 
   // Backend auto-lock hook (e.g. native OS window minimized event)
-  window.onBackendAutoLocked = async function (reason) {
-    if (state.lockingInProgress) return;
-    stopTotpTimer();
-    closeModal();
-    closeSettingsPopover();
-    clearSensitiveDomInputs();
-    state.entries = [];
-    state.revealedSecrets.clear();
-    state.healthReport = null;
-    state.mode = "view";
-    try {
-      const status = await api().get_status();
-      renderAuthStatus(status);
-    } catch (_) {
-      $("auth-screen").classList.remove("hidden");
-      $("app-workspace").classList.add("hidden");
-    }
-    if (reason) showToast(reason, "info");
-  };
+  window.onBackendAutoLocked = (reason) => lockWorkspaceWithReason(reason, true);
 
   // External file modification hook invoked from Python FileWatcher
   window.onExternalVaultChanged = function () {
