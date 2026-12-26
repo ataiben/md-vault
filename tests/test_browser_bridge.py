@@ -68,13 +68,15 @@ def test_extension_and_desktop_share_icons():
 
 
 def test_origin_and_native_message_boundaries(tmp_path):
-    for site in ("https://example.org", SITE, "https://[::1]:9443", "https://xn--fiqs8s.example"):
+    for site in ("https://example.org", SITE, "https://[::1]:9443", "https://[2001:db8::1]",
+                 "https://xn--fiqs8s.example"):
         assert valid_origin(site)
     for site in ("https://example.org:65536", "http://example.org", "file:///local", "https://example.org/",
                  "https://example.org?x=1", "https://example.org#fragment", "https://user@site.test",
                  "https://example.org\\path", "https://example.org\n", "https://[123:2]", None):
         assert not valid_origin(site)
     for frame in (_frame({"origin": SITE, "url": "private path"}), _frame({"origin": SITE + "/path"}),
+                  _frame({"origin": "https://[123:2]:8443"}),
                   _frame({"action": "ping", "origin": SITE}), _frame({"origin": None}), _frame({"action": "open"}),
                   _frame(["open", SITE]), b"1", b"\x01\0\0\0{", b"\xff" * 4, _frame({"origin": SITE})[:-1]):
         output = io.BytesIO()

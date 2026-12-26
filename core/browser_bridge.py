@@ -7,6 +7,7 @@ import re
 import struct
 import sys
 import threading
+from ipaddress import IPv6Address
 from multiprocessing.connection import Client, Listener
 from pathlib import Path
 from typing import BinaryIO, Callable, Optional
@@ -32,6 +33,9 @@ def valid_origin(origin: object) -> bool:
         return False
     try:
         parts = urlsplit(origin)
+        # Older Python builds split bracketed hosts without validating the IPv6 address.
+        if parts.netloc.startswith("["):
+            IPv6Address(parts.hostname)
         return bool(parts.hostname) and parts.port not in (0, 443)
     except ValueError:
         return False
