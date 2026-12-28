@@ -261,11 +261,13 @@ def test_builtin_totp_rfc6238_and_markdown_roundtrip(tmp_path: Path):
     assert tok0["code"] == "282760"
     assert tok0["digits"] == 6
     assert tok0["remaining"] == 30
+    assert tok0["expires_at"] == 30
 
     # otpauth:// URI with custom digits=8 and SHA256
     uri = "otpauth://totp/GitHub:octocat?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&algorithm=SHA256&digits=8&period=30"
     tok_uri = generate_totp_token(uri, timestamp=1700000000)
     assert len(tok_uri["code"]) == 8
+    assert tok_uri["expires_at"] == 1700000000 + tok_uri["remaining"]
     assert tok_uri["algorithm"] == "SHA256"
 
     api = VaultApi(tmp_path)

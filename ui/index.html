@@ -9,7 +9,7 @@
 </head>
 <body>
   <!-- Toast Container -->
-  <div id="toast-container" class="toast-container"></div>
+  <div id="toast-container" class="toast-container" role="status" aria-live="polite"></div>
 
   <!-- ==================== AUTH / ONBOARDING VIEW ==================== -->
   <section id="auth-screen" class="auth-screen">
@@ -52,7 +52,7 @@
           </div>
         </div>
         <button type="button" class="btn btn-ghost btn-block hidden" id="btn-device-unlock"></button>
-        <div id="unlock-error" class="form-error hidden"></div>
+        <div id="unlock-error" class="form-error hidden" role="alert"></div>
         <button type="submit" class="btn btn-primary btn-block" id="btn-unlock-submit">解锁密码库</button>
         <div class="auth-footer-hint">
           请牢记主密码。换机或系统验证不可用时，需要用它解锁密码库。
@@ -88,7 +88,7 @@
           <input type="checkbox" id="create-use-template" checked />
           <span>生成示例分类与演示模板（含开发云服务、主邮箱、娱乐平台等示例，可随时改删）</span>
         </label>
-        <div id="create-error" class="form-error hidden"></div>
+        <div id="create-error" class="form-error hidden" role="alert"></div>
         <button type="submit" class="btn btn-primary btn-block" id="btn-create-submit">创建并进入密码库</button>
       </form>
     </div>
@@ -255,14 +255,15 @@
             <input
               type="text"
               id="search-input"
-              placeholder="搜索标题、账号、平台、标签、手机、备注... (Ctrl+F)"
+              placeholder="搜索账号，空格分隔关键词"
+              aria-label="在当前列表搜索账号" title="↑ ↓ 切换记录，Esc 清空搜索"
               autocomplete="off"
             />
             <button type="button" id="btn-clear-search" class="clear-search-btn hidden" title="清空搜索">×</button>
           </div>
           <div class="list-meta-bar">
             <span id="list-filter-label">全部账号</span>
-            <span id="list-result-count">0 条记录</span>
+            <span id="list-result-count" aria-live="polite">0 条记录</span>
             <button type="button" class="link-btn" id="btn-batch">批量整理</button>
           </div>
         </div>
@@ -275,8 +276,8 @@
         <!-- Empty Placeholder -->
         <div id="detail-empty" class="detail-empty">
           <div class="empty-illustration">🔐</div>
-          <h3>选择左侧账号查看详情，或新建一条记录</h3>
-          <p>支持按平台与标签多维归档，密码与密保自动使用 AES-256-GCM 加密写入本地 Markdown 文件。</p>
+          <h3></h3>
+          <p></p>
           <button type="button" class="btn btn-primary" id="btn-empty-new">+ 新建第一个账号</button>
         </div>
 
@@ -338,22 +339,8 @@
                 <div class="input-with-action">
                   <input type="password" id="field-password" placeholder="输入密码或点击右侧生成" autocomplete="off" />
                   <button type="button" class="icon-btn toggle-pwd-btn" data-target="field-password" title="显示/隐藏">👁</button>
-                  <button type="button" class="btn btn-ghost btn-xs" id="btn-inline-gen-pwd" title="随机生成强密码">🎲 生成</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-inline-gen-pwd" title="先预览，再决定是否填入密码">🎲 生成</button>
                 </div>
-              </div>
-            </div>
-
-            <!-- Inline Quick Password Generator Panel -->
-            <div id="inline-pwgen-box" class="inline-pwgen-box hidden">
-              <div class="pwgen-row">
-                <label>长度: <strong id="inline-pw-len-val">18</strong></label>
-                <input type="range" id="inline-pw-len" min="8" max="48" value="18" />
-                <label class="chk-inline"><input type="checkbox" id="inline-pw-upper" checked /> A-Z</label>
-                <label class="chk-inline"><input type="checkbox" id="inline-pw-lower" checked /> a-z</label>
-                <label class="chk-inline"><input type="checkbox" id="inline-pw-digits" checked /> 0-9</label>
-                <label class="chk-inline"><input type="checkbox" id="inline-pw-symbols" checked /> 符号</label>
-                <label class="chk-inline"><input type="checkbox" id="inline-pw-noamb" checked /> 去混淆</label>
-                <button type="button" class="btn btn-primary btn-xs" id="btn-inline-pw-refresh">重新生成并填入</button>
               </div>
             </div>
 
@@ -432,8 +419,9 @@
           </div>
 
           <div class="editor-footer">
+            <span id="editor-status" role="status"></span>
             <button type="button" class="btn btn-ghost" id="btn-cancel-edit">取消</button>
-            <button type="submit" class="btn btn-primary" id="btn-save-entry">💾 保存并持久化至 .md</button>
+            <button type="submit" class="btn btn-primary" id="btn-save-entry">保存账号</button>
           </div>
         </form>
       </section>
@@ -442,10 +430,10 @@
 
   <!-- ==================== UNIVERSAL MODAL OVERLAY ==================== -->
   <div id="modal-overlay" class="modal-overlay hidden">
-    <div class="modal-card" id="modal-card">
+    <div class="modal-card" id="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1">
       <div class="modal-header">
         <h3 id="modal-title">提示</h3>
-        <button type="button" class="icon-btn" id="btn-modal-close">✕</button>
+        <button type="button" class="icon-btn" id="btn-modal-close" aria-label="关闭弹窗" title="关闭 (Esc)">✕</button>
       </div>
       <div class="modal-body" id="modal-body"></div>
       <div class="modal-footer" id="modal-footer"></div>

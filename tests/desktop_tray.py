@@ -20,7 +20,7 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
     api._storage.set_auto_check_updates(False)
     master = secrets.token_urlsafe(24) + "Aa4!"
     assert api.create_vault(master, "Tray test", False)["ok"]
-    assert api.save_entry({"title": "Sample", "password": secrets.token_urlsafe()})["ok"]
+    assert api.save_entry({"title": "Sample", "url": "https://site.test", "password": secrets.token_urlsafe()})["ok"]
     api.lock_vault()
     page = Path(__file__).resolve().parents[1] / "ui" / "index.html"
     window = webview.create_window(
@@ -76,7 +76,17 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
             shortcut = api._global_search
             assert shortcut.tray.Visible
             assert api._storage.global_search_enabled
+            reveal = "document.querySelector('.reveal-trigger[data-field-key=password]')"
+            js(reveal + ".click()")
+            wait(lambda: js(reveal + ".getAttribute('aria-pressed')==='true'"), "reveal")
+            assert api._open_site_search("https://site.test")
+            js("el('quick-query').value='Sample'; el('quick-query').dispatchEvent(new Event('input'))")
+            window.minimize()
+            wait(lambda: js(reveal + ".getAttribute('aria-pressed')==='false'"), "mask on minimize")
+            window.restore()
+            assert js("el('quick-query').value==='Sample' && el('quick-results').firstChild.matches('.active')")
             close_button()
+            wait(lambda: js("!el('quick-query')"), "dismiss site search on tray close")
             assert api.get_status()["is_unlocked"]
             invoke_shortcut()
             wait(lambda: js("el('quick-results')?.children.length===1"), "search")

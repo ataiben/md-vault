@@ -167,9 +167,9 @@ class VaultApi:
 
     def _bind_window(self, window: Any) -> None:
         self._window = window
-        window.events.minimized += self._on_background
+        window.events.minimized += lambda: self._on_background(minimized=True)
 
-    def _on_background(self, force_lock: bool = False) -> None:
+    def _on_background(self, force_lock: bool = False, *, minimized: bool = False) -> None:
         """Run off the GUI thread so WebView can process the resulting JS notification."""
         with self._lock:
             should_lock = self._doc is not None and (force_lock or self._storage.lock_on_minimize)
@@ -180,7 +180,7 @@ class VaultApi:
                 "window.onBackendAutoLocked('密码库已锁定'); void 0"
             )
         else:
-            self._window.evaluate_js("window.onWindowHidden(); void 0")
+            self._window.evaluate_js(f"window.onWindowHidden({json.dumps(minimized)}); void 0")
 
     def quit_app(self) -> None:
         """Detach the close-to-tray handler before an explicit quit or updater restart."""
@@ -1133,8 +1133,12 @@ class VaultApi:
                 tags = [str(t).strip() for t in raw_tags if str(t).strip()]
 
             try:
-                private_fields = validate_private_fields(payload.get("private_fields", {}))
                 expires_on = validate_expiry_date(str(payload.get("expires_on", "")).strip())
+            except ValueError as exc:
+                return {"ok": False, "error_field": "expires_on", "error": str(exc)}
+
+            try:
+                private_fields = validate_private_fields(payload.get("private_fields", {}))
                 login_via = str(payload.get("login_via", "")).strip()
                 if len(login_via.splitlines()) > 1:
                     raise ValueError("第三方登录信息不能包含换行")
@@ -2117,11 +2121,17 @@ class VaultApi:
         # Prepend https:// only when no URI scheme (excluding host:port) is present
         if "://" not in raw and not re.match(r"^[a-zA-Z][a-zA-Z0-9+\-.]*:(?!\d)", raw):
             raw = "https://" + raw
-        parsed = urlparse(raw)
-        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-            return {"ok": False, "error": "仅支持打开有效的 http / https 网页链接"}
         try:
-            webbrowser.open(raw)
+            parsed = urlparse(raw)
+            if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+                return {"ok": False, "error": "仅支持打开有效的 http / https 网页链接"}
+            # urllib validates the port only when it is accessed.
+            _ = parsed.port
+        except ValueError:
+            return {"ok": False, "error": "网址格式不正确，请检查主机名和端口"}
+        try:
+            if not webbrowser.open(raw):
+                return {"ok": False, "error": "无法打开网站，请检查系统默认浏览器设置"}
             return {"ok": True, "url": raw}
         except Exception as exc:
             return {"ok": False, "error": f"打开浏览器失败: {exc}"}

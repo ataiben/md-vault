@@ -151,7 +151,8 @@ def test_expiry_and_login_provider_round_trip_and_validation(unlocked):
     assert other["rows"][0]["different"] == ["凭据到期日"]
     original = api._storage.vault_path.read_bytes()
     for invalid in ("2027-02-29", "2028-2-29", "20280229", "invalid"):
-        assert not api.save_entry({**data, "expires_on": invalid})["ok"]
+        response = api.save_entry({**data, "expires_on": invalid})
+        assert not response["ok"] and response["error_field"] == "expires_on"
         assert not api.preview_csv_content(csv_text.replace("2028-02-29", invalid))["ok"]
     assert not api.save_entry({**data, "login_via": "Apple\n## x"})["ok"]
     assert api._storage.vault_path.read_bytes() == original

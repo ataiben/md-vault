@@ -111,7 +111,13 @@ def test_category_scoped_saved_tags_and_url_launcher(tmp_path: Path, monkeypatch
 
     bad_url = api.open_external_url("javascript:alert(1)")
     assert bad_url["ok"] is False
+    for invalid in ("https://[", "https://:443", "https://example.org:65536"):
+        assert not api.open_external_url(invalid)["ok"]
     assert len(opened_urls) == 1
+
+    monkeypatch.setattr("webbrowser.open", lambda url: False)
+    failed = api.open_external_url("https://example.org")
+    assert not failed["ok"] and "浏览器" in failed["error"]
 
     api._storage.stop_watching()
 

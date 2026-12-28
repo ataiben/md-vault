@@ -220,5 +220,6 @@ def generate_totp_token(
         "digits": digits,
         "period": period,
         "remaining": remaining,
+        "expires_at": (counter + 1) * period,
         "algorithm": algo,
     }

@@ -26,7 +26,7 @@
     mode: "view", // "view" | "edit"
     editorSession: null,
     vaultSession: 0,
-    revealedSecrets: new Map(),
+    viewRevision: 0,
     totpTimer: null,
     totpState: null,
     healthReport: null,
@@ -58,9 +58,16 @@
       .replace(/'/g, "&#39;");
   }
 
-  function showToast(message, type = "info") {
+  function showToast(message, type = "info", group = "") {
     const container = $("toast-container");
     const el = document.createElement("div");
+    for (const previous of container.children) {
+      if ((group && previous.dataset.group === group) || previous.textContent === message) {
+        previous.remove();
+        break;
+      }
+    }
+    if (group) el.dataset.group = group;
     el.className = `toast ${type}`;
     el.textContent = message;
     container.appendChild(el);
@@ -94,9 +101,16 @@
   }
 
   // ==================== MODAL HELPER ====================
+  let modalOpener = null;
+
   function openModal({ title, bodyHtml, footerButtons = [], wide = false }) {
+    state.viewRevision++;
     const card = $("modal-card");
-    if (card) card.classList.toggle("wide", Boolean(wide));
+    if ($("modal-overlay").classList.contains("hidden")) {
+      modalOpener = document.activeElement;
+      $("app-workspace").inert = $("auth-screen").inert = true;
+    }
+    card.classList.toggle("wide", wide);
     $("modal-title").textContent = title;
     $("modal-body").innerHTML = bodyHtml;
     $("modal-body").scrollTop = 0;
@@ -113,16 +127,20 @@
       footer.appendChild(btn);
     });
     $("modal-overlay").classList.remove("hidden");
+    card.focus({ preventScroll: true });
   }
 
   function closeModal(returnFocus = true) {
+    state.viewRevision++;
     if ($("csv-preview")) api().cancel_csv_import($("csv-preview").dataset.previewId);
     if ($("quick-query") && state.globalSearchActive) finishGlobalSearch(returnFocus !== false);
     $("modal-overlay").classList.add("hidden");
-    const card = $("modal-card");
-    if (card) card.classList.remove("wide");
-    $("modal-body").innerHTML = "";
-    $("modal-footer").innerHTML = "";
+    $("modal-card").classList.remove("wide");
+    $("modal-body").replaceChildren();
+    $("modal-footer").replaceChildren();
+    $("app-workspace").inert = $("auth-screen").inert = false;
+    if (returnFocus && !state.lockingInProgress) modalOpener?.focus({ preventScroll: true });
+    modalOpener = null;
   }
 
   // ==================== SECURITY, AUTO-LOCK & CONFLICT HELPERS ====================
@@ -143,15 +161,9 @@
     }
   }
 
-  function clearTotpIntervalOnly() {
-    if (state.totpTimer) {
-      clearInterval(state.totpTimer);
-      state.totpTimer = null;
-    }
-  }
-
   function stopTotpTimer() {
-    clearTotpIntervalOnly();
+    clearTimeout(state.totpTimer);
+    state.totpTimer = null;
     state.totpState = null;
   }
 
@@ -164,7 +176,6 @@
 
   function syncTotpDomElements() {
     const t = state.totpState;
-    if (!t || t.noTotp) return;
     const codeEl = $("totp-code-val");
     const countEl = $("totp-countdown-val");
     const fillEl = $("totp-progress-fill");
@@ -173,6 +184,7 @@
       codeEl.textContent = "配置无效";
       codeEl.classList.add("expiring");
       countEl.textContent = "请检查密钥";
+      countEl.title = t.error;
       fillEl.style.width = "0%";
       return;
     }
@@ -187,77 +199,47 @@
     fillEl.classList.toggle("expiring", expiring);
   }
 
-  function ensureTotpInterval(entryId) {
-    if (state.totpTimer) return;
-    state.totpTimer = setInterval(() => {
-      if (
-        !isWorkspaceUnlocked() ||
-        state.mode !== "view" ||
-        state.filterType === "health" ||
-        state.selectedId !== entryId
-      ) {
-        stopTotpTimer();
-        return;
-      }
-      if (!state.totpState || state.totpState.error || state.totpState.noTotp) {
-        clearTotpIntervalOnly();
-        return;
-      }
-      state.totpState.remaining = (Number(state.totpState.remaining) || 1) - 1;
-      if (state.totpState.remaining <= 0) {
-        refreshTotpFromBackend(entryId);
+  // Count down from the backend's expiry. Minimized windows can miss entire timer ticks.
+  function tickTotp() {
+    clearTimeout(state.totpTimer);
+    const token = state.totpState;
+    if (!token?.expires_at) return;
+    const now = Date.now();
+    const remaining = token.expires_at - Math.floor(now / 1000);
+    if (remaining <= 0 || remaining > token.period) {
+      stopTotpTimer();
+      if (state.mode === "edit") {
+        updateEditorTotpPreview();
       } else {
-        syncTotpDomElements();
+        $("totp-code-val").textContent = "••• •••";
+        $("totp-countdown-val").textContent = "刷新中…";
+        refreshTotpFromBackend(token.entryId);
       }
-    }, 1000);
+      return;
+    }
+    if (state.mode === "edit") {
+      $("totp-preview-clock").textContent = `${remaining} 秒后刷新`;
+    } else {
+      token.remaining = remaining;
+      syncTotpDomElements();
+    }
+    state.totpTimer = setTimeout(tickTotp, 1000 - now % 1000);
   }
 
   async function refreshTotpFromBackend(entryId) {
+    const row = $("totp-live-row");
     try {
       const res = await sessionResult(api().get_entry_totp(entryId));
-      if (!res) return;
-      if (state.selectedId !== entryId || state.mode !== "view" || state.filterType === "health") {
-        return;
-      }
-      if (res && res.ok) {
-        const hadLiveDom = Boolean($("totp-code-val"));
-        state.totpState = {
-          entryId,
-          code: res.code,
-          remaining: res.remaining,
-          period: res.period,
-          digits: res.digits,
-          source: res.source || "totp_secret",
-          noTotp: false,
-          error: null,
-        };
-        ensureTotpInterval(entryId);
-        if (!hadLiveDom) {
-          renderRightPane();
-        } else {
-          syncTotpDomElements();
-        }
-      } else if (res && res.no_totp) {
-        clearTotpIntervalOnly();
-        state.totpState = { entryId, noTotp: true, error: null };
-      } else {
-        clearTotpIntervalOnly();
-        state.totpState = {
-          entryId,
-          noTotp: false,
-          error: (res && res.error) || "无效密钥",
-        };
-        syncTotpDomElements();
-      }
-    } catch (_) {
-      // Ignore transient errors while locked
+      if (!res || !row.isConnected) return;
+      if (!res.ok) throw new Error(res.error);
+      state.totpState = { entryId, ...res };
+      tickTotp();
+    } catch (error) {
+      if (!row.isConnected) return;
+      stopTotpTimer();
+      state.totpState = { entryId, error: error.message };
+      syncTotpDomElements();
     }
-  }
-
-  function startTotpLoop(entryId) {
-    stopTotpTimer();
-    refreshTotpFromBackend(entryId);
-    ensureTotpInterval(entryId);
   }
 
   async function importTotpQr(image = null) {
@@ -283,6 +265,7 @@
       if (input.value !== original) return showToast("内容已更改，请重新导入二维码", "info");
       if (res.replacing && !window.confirm("替换当前动态码密钥？其他恢复信息将保留，保存账号后生效。")) return;
       input.value = res.value;
+      markEditorChanged();
       updateEditorTotpPreview();
       showToast("已识别动态码，请核对后保存账号", "success");
     } catch (error) {
@@ -302,6 +285,7 @@
       const additions = [...new Set(codes)].filter(code => !existing.has(code));
       if (!additions.length) return showToast("这些恢复码已经在列表中", "info");
       input.value = [input.value.trim(), ...additions.map(code => "- [ ] " + code)].filter(Boolean).join("\n");
+      markEditorChanged();
       closeModal();
       updateEditorTotpPreview();
       showToast("已添加 " + additions.length + " 条恢复码，保存账号后生效", "success");
@@ -319,32 +303,30 @@
   }
 
   async function updateEditorTotpPreview() {
-    const inputEl = $("field-2fa");
-    const previewEl = $("totp-editor-preview");
-    if (!inputEl || !previewEl) return;
-    const val = inputEl.value.trim();
-    if (!val) {
-      previewEl.classList.add("hidden");
-      previewEl.innerHTML = "";
-      return;
-    }
+    const editor = state.editorSession;
+    const input = $("field-2fa");
+    const preview = $("totp-editor-preview");
+    const val = input.value.trim();
+    const current = () => editor === state.editorSession && input.value.trim() === val;
+    stopTotpTimer();
+    preview.replaceChildren();
+    preview.classList.toggle("hidden", !val);
+    if (!val) return;
     try {
       const res = await api().preview_totp_secret(val);
-      if ($("field-2fa").value.trim() !== val) return;
-      previewEl.classList.remove("hidden");
-      if (res && res.ok) {
-        previewEl.innerHTML = `<span style="color:var(--success);font-weight:600">✓ 已识别 TOTP 动态码密钥 · 实时验证码：${escapeHtml(
-          formatTotpCode(res.code)
-        )}</span><span>每 ${Number(res.period) || 30}s 刷新（剩余 ${Number(res.remaining) || 0}s）</span>`;
-      } else if (res && res.invalid_uri) {
-        previewEl.innerHTML = `<span style="color:var(--danger);font-weight:600">✕ ${escapeHtml(
-          res.error || "otpauth:// 链接格式无效"
-        )}</span><span>请检查链接中的 secret 参数</span>`;
+      if (!current()) return;
+      if (res.ok) {
+        preview.innerHTML = `<span style="color:var(--success);font-weight:600">✓ 已识别 TOTP · ${escapeHtml(formatTotpCode(res.code))}</span>
+          <span id="totp-preview-clock"></span>`;
+        state.totpState = { expires_at: res.expires_at, period: res.period };
+        tickTotp();
+      } else if (res.backup_only) {
+        preview.textContent = "将作为加密恢复信息保存。若需生成动态码，请输入 Base32 密钥或 otpauth:// 链接。";
       } else {
-        previewEl.innerHTML = `<span style="color:var(--text-muted)">ℹ 将作为加密备用恢复码保存（如需自动生成 6 位动态码，可填入 Base32 密钥或 otpauth:// 链接）</span>`;
+        preview.innerHTML = `<span style="color:var(--danger)">无法生成动态码 · ${escapeHtml(res.error)}</span>`;
       }
-    } catch (_) {
-      previewEl.classList.add("hidden");
+    } catch (error) {
+      if (current()) preview.textContent = "无法预览动态码 · " + error.message;
     }
   }
 
@@ -384,8 +366,26 @@
     }
   }
 
+  function showPassword(input, visible) {
+    input.type = visible ? "text" : "password";
+    const button = document.querySelector(`.toggle-pwd-btn[data-target="${input.id}"]`);
+    button.title = visible ? "隐藏密码" : "显示密码";
+    button.setAttribute("aria-label", button.title);
+    button.setAttribute("aria-pressed", String(visible));
+  }
+
+  function clearAuthPasswords() {
+    $("unlock-password").value = "";
+    $("create-password").value = "";
+    $("create-password-confirm").value = "";
+    showPassword($("unlock-password"), false);
+    showPassword($("create-password"), false);
+  }
+
   function clearEditorSecrets() {
+    stopTotpTimer();
     state.editorSession = null;
+    $("editor-status").textContent = "";
     $("field-password").value = "";
     $("field-2fa").value = "";
     $("login-options").replaceChildren();
@@ -397,14 +397,7 @@
 
   function clearSensitiveDomInputs() {
     clearEditorSecrets();
-    [
-      "unlock-password",
-      "create-password",
-      "create-password-confirm",
-    ].forEach((id) => {
-      const el = $(id);
-      if (el) el.value = "";
-    });
+    clearAuthPasswords();
     const detailEl = $("detail-view");
     if (detailEl) detailEl.innerHTML = "";
     const healthEl = $("health-view");
@@ -416,6 +409,41 @@
     const session = state.vaultSession;
     const result = await pending;
     return session === state.vaultSession && !state.lockingInProgress ? result : null;
+  }
+
+  // A completed write still applies after navigation, but its original dialog or draft may be gone.
+  async function workspaceResult(pending, message) {
+    const revision = state.viewRevision;
+    const entries = state.entries;
+    let res = await sessionResult(pending);
+    if (!res || (revision === state.viewRevision && entries === state.entries)) return res;
+    if (!res.ok) {
+      showToast(res.error, "error");
+      return null;
+    }
+    if (res.warning || message) showToast(res.warning || message, res.warning ? "error" : "success");
+    if (entries !== state.entries) {
+      // A newer response has already arrived. Read the current committed data.
+      res = await sessionResult(api().get_vault_data());
+      if (!res) return null;
+      if (!res.ok) {
+        showToast("刷新账号失败 · " + res.error, "error");
+        return null;
+      }
+    }
+    syncVaultData(res);
+    if (state.filterType === "category" && !state.categories.includes(state.filterCategory)) {
+      state.filterType = "all";
+      state.filterCategory = "";
+    }
+    if (state.editorSession) {
+      const current = $("field-category").value;
+      const saved = state.entries.find(entry => entry.id === $("field-id").value);
+      populateCategorySelect(state.categories.includes(current) ? current : saved?.category || "未分类");
+      renderPresetTagsBar();
+    }
+    renderWorkspace();
+    return null;
   }
 
   async function lockWorkspaceWithReason(reason = "密码库已安全锁定", backendLocked = false) {
@@ -517,7 +545,7 @@
           className: "btn-ghost",
           onClick: async () => {
             closeModal();
-            const res = await sessionResult(api().reload_from_disk());
+            const res = await workspaceResult(api().reload_from_disk(), "已同步外部文件");
             if (!res) return;
             if (res.ok) {
               showToast("已重新加载外部最新 .md 文件内容", "info");
@@ -559,8 +587,9 @@
   function closeSettingsPopover() {
     const pop = $("settings-popover");
     const btn = $("btn-sidebar-settings");
-    if (pop) pop.classList.add("hidden");
-    if (btn) btn.classList.remove("active");
+    if (pop.contains(document.activeElement)) btn.focus({ preventScroll: true });
+    pop.classList.add("hidden");
+    btn.classList.remove("active");
   }
 
   function renderUpdateIndicators() {
@@ -646,6 +675,7 @@
 
   function clearVaultView() {
     state.vaultSession++;
+    $("toast-container").replaceChildren();
     $("app-workspace").classList.add("hidden");
     clearSensitiveDomInputs();
     $("entry-editor").reset();
@@ -656,7 +686,6 @@
     state.savedTags = {};
     state.tagCounts = {};
     state.entries = [];
-    state.revealedSecrets.clear();
     state.recentIds = [];
     state.selectedContact = "";
     state.checkedBindings.clear();
@@ -705,19 +734,16 @@
       $("unlock-form").classList.remove("hidden");
       $("create-form").classList.add("hidden");
       $("unlock-vault-name").textContent = state.vaultName;
-      $("unlock-password").value = "";
-      setTimeout(() => $("unlock-password").focus(), 60);
+      $("unlock-password").focus();
     } else {
       $("unlock-form").classList.add("hidden");
       $("create-form").classList.remove("hidden");
-      $("create-password").value = "";
-      $("create-password-confirm").value = "";
-      if ($("create-pwd-meter")) $("create-pwd-meter").classList.add("hidden");
-      setTimeout(() => $("create-password").focus(), 60);
+      $("create-pwd-meter").classList.add("hidden");
+      $("create-password").focus();
     }
   }
 
-  function applyUnlockedState(res, preferredId = null) {
+  function syncVaultData(res) {
     if (res.app_version) state.appVersion = res.app_version;
     if (typeof res.auto_check_updates === "boolean") {
       state.autoCheckUpdates = res.auto_check_updates;
@@ -734,6 +760,7 @@
     state.vaultPath = res.vault_path || "";
     state.categories = res.categories || [];
     state.entries = res.entries || [];
+    $("quick-query")?.dispatchEvent(new Event("entrieschange"));
     state.today = localDay();
     state.tagCounts = res.tag_counts || {};
     state.savedTags = res.saved_tags || {};
@@ -741,6 +768,7 @@
     renderUpdateIndicators();
     syncAutoLockLabel();
 
+    if (!isWorkspaceUnlocked()) clearAuthPasswords();
     $("auth-screen").classList.add("hidden");
     $("app-workspace").classList.remove("hidden");
     $("header-vault-name").textContent = state.vaultName;
@@ -755,22 +783,23 @@
     if (res.auto_sealed) {
       showToast("已识别外部编辑器填写的明文凭据，并自动使用 AES-256-GCM 加密落盘", "success");
     }
+  }
 
-    if (state.filterType === "expiry" && !getFilteredEntries().some(e => e.id === (preferredId || state.selectedId))) {
-      state.selectedId = getFilteredEntries()[0]?.id || null;
-    } else if (preferredId && state.entries.some((e) => e.id === preferredId)) {
+  function applyUnlockedState(res, preferredId = null) {
+    state.viewRevision++;
+    syncVaultData(res);
+    if (preferredId) {
       state.selectedId = preferredId;
       if (state.filterType === "health") state.filterType = "all";
-    } else if (!state.selectedId || !state.entries.some((e) => e.id === state.selectedId)) {
-      const visible = getFilteredEntries();
-      state.selectedId = visible.length > 0 ? visible[0].id : null;
     }
 
     state.mode = "view";
-    state.revealedSecrets.clear();
     stopTotpTimer();
     renderWorkspace();
-    if (state.globalSearchActive) openQuickSearch();
+    if (state.globalSearchActive) {
+      $("toast-container").querySelector('[data-group="unlock-hint"]')?.remove();
+      openQuickSearch();
+    }
   }
 
   // ==================== FILTERING & RENDERING ====================
@@ -799,12 +828,12 @@
     openModal({
       title: "全库查找快捷键",
       bodyHtml: `
-        <label for="quick-record">按下 ${isMac ? "⌘" : "Ctrl"} 和一个字母或数字，可加 Shift</label>
+        <label for="quick-record">应用内快捷键 · 按下 ${isMac ? "⌘" : "Ctrl"} 和一个字母或数字，可加 Shift</label>
         <input id="quick-record" type="text" readonly>
         <div class="quick-hint" id="quick-feedback" role="status"></div>
         <label class="checkbox-row ${state.globalSearchSupported ? "" : "hidden"}">
           <input id="global-search-enabled" type="checkbox" ${state.globalSearchEnabled ? "checked" : ""}>
-          <span>允许在其他应用中按 ${isMac ? "⌘ + ⌥ + K" : "Ctrl + Alt + K"} 呼出查找<br>
+          <span>启用全局快捷键（固定为 ${isMac ? "⌘ + ⌥ + K" : "Ctrl + Alt + K"}）<br>
           ${isMac ? "点关闭按钮后最小化到程序坞，按 ⌘ + Q 退出。" : "点 × 收到系统托盘，右键托盘图标可打开、锁定或退出。"}<br>隐藏后仍按「自动锁定」设置保护密码库。</span>
         </label>`,
       footerButtons: [
@@ -843,11 +872,17 @@
     record(pending);
   }
 
-  function searchText(entry) {
-    return [
+  function searchTerms(value) {
+    return value.toLowerCase().split(/\s+/).filter(Boolean);
+  }
+
+  function matchesSearch(entry, terms) {
+    if (!terms.length) return true;
+    const text = [
       entry.title, entry.category, entry.platform, entry.username, entry.phone,
       entry.recovery_email, entry.login_via, entry.expires_on, entry.url, entry.notes, ...(entry.tags || []),
     ].join(" ").toLowerCase();
+    return terms.every(term => text.includes(term));
   }
 
   function rememberEntry(entry) {
@@ -990,19 +1025,18 @@
 
   function finishGlobalSearch(returnFocus) {
     state.globalSearchActive = false;
+    $("toast-container").querySelector('[data-group="unlock-hint"]')?.remove();
     api().finish_global_search(returnFocus);
   }
 
-  window.onWindowHidden = function () {
+  window.onWindowHidden = function (minimized) {
     closeSettingsPopover();
-    if ($("quick-query") || $("site-empty")) closeModal(false);
+    const dismissSearch = $("quick-query") && (!minimized || state.globalSearchActive);
+    if (dismissSearch || $("site-empty") || $("modal-pw-output")) closeModal(false);
     else if (state.globalSearchActive) finishGlobalSearch(false);
     $("unlock-password").value = "";
-    $("field-password").type = "password";
-    if (state.revealedSecrets.size) {
-      state.revealedSecrets.clear();
-      if (state.mode === "view") renderRightPane();
-    }
+    document.querySelectorAll(".toggle-pwd-btn").forEach(button => showPassword($(button.dataset.target), false));
+    if (!$("detail-view").classList.contains("hidden")) renderRightPane();
   };
 
   window.onGlobalSearch = function () {
@@ -1012,13 +1046,17 @@
       return;
     }
     if (isWorkspaceUnlocked()) {
+      if ($("quick-query")) {
+        $("quick-query").focus();
+        if (!state.globalSearchActive) finishGlobalSearch(false);
+        return;
+      }
       state.globalSearchActive = true;
-      if ($("quick-query")) $("quick-query").focus();
-      else openQuickSearch();
+      openQuickSearch();
     } else if (!$("unlock-form").classList.contains("hidden")) {
       state.globalSearchActive = true;
       $("unlock-password").focus();
-      showToast("解锁后继续全库查找，Esc 取消");
+      showToast("解锁后继续全库查找，Esc 取消", "info", "unlock-hint");
     } else {
       finishGlobalSearch(false);
     }
@@ -1037,8 +1075,16 @@
 
   window.onBrowserSearch = function (origin) {
     checkIdleAutoLock();
-    if (!isWorkspaceUnlocked() || state.lockingInProgress || !$("modal-overlay").classList.contains("hidden")) {
-      return false;
+    if (!isWorkspaceUnlocked() || state.lockingInProgress) return false;
+    if (!$("modal-overlay").classList.contains("hidden")) {
+      const current = document.querySelector("#site-origin bdi");
+      if (!current) return false;
+      if (current.textContent === origin) {
+        $("quick-query")?.focus({ preventScroll: true });
+        return true;
+      }
+      // A lookup for a different site must not reuse the previous selection or filter.
+      closeModal(false);
     }
     openQuickSearch(origin);
     return !!$("site-origin");
@@ -1072,7 +1118,7 @@
     });
 
     function startEdit(entryId) {
-      if (state.mode === "edit" && !window.confirm("这会放弃当前未保存的编辑，继续吗？")) return;
+      if (!confirmEditorDiscard("打开本站账号编辑页")) return;
       closeModal(false);
       if (entryId) {
         openEditorById(entryId, false, "field-url", origin);
@@ -1100,39 +1146,72 @@
     if (origin && !state.entries.some(entry => matchesSite(entry.url, origin))) {
       return openMissingSite(origin);
     }
+    const singleUse = state.globalSearchActive;
     const actions = [
-      { key: "Enter", label: "复制密码", available: e => e.has_password, run: e => api().copy_entry_secret(e.id, "password", 30) },
-      { key: "U", label: "复制账号", available: e => e.username, run: e => api().copy_to_clipboard(e.username, 30, true) },
-      { key: "T", label: "复制动态码", available: e => e.has_totp, run: e => api().copy_entry_totp(e.id, 30) },
-      { key: "O", label: "打开网站", available: e => e.url, run: e => api().open_external_url(e.url) },
+      { key: "U", label: "复制账号", unavailable: "此记录未填写账号", available: e => e.username, run: e => api().copy_to_clipboard(e.username, 30, true) },
+      { key: "Enter", label: "复制密码", unavailable: "此记录未保存密码", available: e => e.has_password, run: e => api().copy_entry_secret(e.id, "password", 30) },
+      { key: "T", label: "复制动态码", unavailable: "此记录未配置动态码", available: e => e.has_totp, run: e => api().copy_entry_totp(e.id, 30) },
+      { key: "O", label: "打开网站", unavailable: "此记录未填写登录网址", available: e => e.url, run: e => api().open_external_url(e.url) },
     ];
     openModal({
       title: origin ? "浏览器 · 本站查找" : "全库查找",
       wide: true,
       bodyHtml: `
-        ${origin ? `<div id="site-origin">仅匹配 <bdi dir="ltr">${escapeHtml(origin)}</bdi>
-          <div class="quick-hint">先核对站点，用 ↑ ↓ 选择账号，再点下方按钮复制。点击账号可打开详情。</div></div>` : ""}
-        <input id="quick-query" type="text" autocomplete="off" spellcheck="false"
-          aria-label="${origin ? "本站查找" : "全库查找"}" placeholder="${origin ? "在本站账号中筛选" : "输入标题、账号、分类、标签或备注，空格分隔关键词"}">
-        <div class="quick-hint"><span id="quick-count" aria-live="polite"></span> · ↑ ↓ 选择 · Enter 打开 · Esc 取消</div>
-        <div id="quick-results"></div>`,
+        ${origin ? `<div id="site-origin">当前站点 <bdi dir="ltr">${escapeHtml(origin)}</bdi></div>` : ""}
+        <div class="quick-input">
+          <input id="quick-query" type="text" autocomplete="off" spellcheck="false"
+            role="combobox" aria-controls="quick-results" aria-expanded="true" aria-autocomplete="list"
+            aria-label="${origin ? "本站查找" : "全库查找"}" placeholder="${origin ? "筛选本站账号" : "输入标题、账号、分类、标签或备注，空格分隔关键词"}">
+          <button type="button" class="icon-btn hidden" id="quick-clear" aria-label="清空筛选">✕</button>
+        </div>
+        <div class="quick-meta">
+          <span id="quick-count" aria-live="polite"></span>
+          <span>${singleUse ? "↑ ↓ 选择 · 单击或 Enter 打开" : "单击或 ↑ ↓ 选择 · 双击或 Enter 打开"} · Esc 关闭</span>
+          <button type="button" id="quick-detail" class="link-btn">查看详情</button>
+        </div>
+        <div id="quick-results" role="listbox" aria-label="账号列表"></div>
+        <div id="quick-status" role="status"></div>`,
       footerButtons: actions.map((action) => ({
-        label: action.label + "  " + shortcutLabel(action.key),
-        className: "quick-action btn-xs " + (action.key === "Enter" ? "btn-primary" : "btn-ghost"),
+        label: action.label,
+        className: "quick-action btn-sm " + (action.key === "Enter" ? "btn-primary" : "btn-ghost"),
         onClick: () => perform(action),
       })),
     });
     const input = $("quick-query");
+    const clear = $("quick-clear");
     const list = $("quick-results");
+    const details = $("quick-detail");
+    const status = $("quick-status");
     const buttons = $("modal-footer").querySelectorAll(".quick-action");
+    buttons.forEach((button, i) => {
+      button.dataset.key = actions[i].key;
+      const key = document.createElement("kbd");
+      key.textContent = shortcutLabel(actions[i].key);
+      button.appendChild(key);
+    });
     let active = 0;
     let matches = [];
     let busy = false;
+    let feedbackTimer;
+
+    function resetFeedback() {
+      clearTimeout(feedbackTimer);
+      status.className = "";
+      if (!matches.length) {
+        status.textContent = input.value ? "换个关键词或清空筛选，试试只输入账号的一部分。" : "先在主窗口新建或导入账号。";
+        return;
+      }
+      status.textContent = singleUse ? "复制后返回原窗口，剪贴板将在 30 秒后自动清空。" :
+        "复制后保留当前选择。粘贴账号后，可回来继续复制密码或动态码。";
+    }
 
     function syncActions() {
       const entry = matches[active];
+      details.disabled = busy || !entry;
       buttons.forEach((button, i) => {
-        button.disabled = busy || !entry || !actions[i].available(entry);
+        const available = entry && actions[i].available(entry);
+        button.disabled = busy || !available;
+        button.title = available ? "" : entry ? actions[i].unavailable : "请先选择账号";
       });
     }
 
@@ -1142,39 +1221,85 @@
       if (busy || !entry || state.lockingInProgress || !action.available(entry)) return;
       busy = true;
       syncActions();
+      resetFeedback();
       try {
         const result = await action.run(entry);
         if (!input.isConnected) return;
         if (!result.ok) throw new Error(result.error);
         rememberEntry(entry);
-        closeModal(action.key !== "O");
-        showToast(action.key === "O" ? "已打开网站" : "已复制，30 秒后自动清空", "success");
+        if (singleUse) {
+          closeModal(action.key !== "O");
+          showToast(action.key === "O" ? "已打开网站" : "已复制，30 秒后自动清空", "success");
+          return;
+        }
+        if (entry !== matches[active]) return;
+        status.className = "copied";
+        if (action.key === "O") {
+          status.textContent = "✓ 已打开网站 · 核对网址后，可继续复制账号和密码";
+        } else if (action.key === "T") {
+          status.textContent = `✓ 动态码已复制 · 复制时剩余 ${result.remaining} 秒，到期后请重新复制`;
+        } else {
+          status.textContent = action.key === "U" ? "✓ 账号已复制 · 粘贴后可继续复制密码" : "✓ 密码已复制 · 30 秒后自动清空剪贴板";
+        }
+        feedbackTimer = setTimeout(resetFeedback, 3500);
       } catch (err) {
-        if (input.isConnected) showToast(err.message, "error");
+        if (input.isConnected) {
+          status.className = "failed";
+          status.textContent = err.message;
+        }
       } finally {
         busy = false;
-        syncActions();
+        if (input.isConnected) {
+          syncActions();
+          input.focus({ preventScroll: true });
+        }
       }
     }
 
-    function render() {
-      const terms = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    function selectMatch(index) {
+      const previous = list.children[active];
+      if (previous) {
+        previous.classList.remove("active");
+        previous.setAttribute("aria-selected", "false");
+      }
+      active = index;
+      const row = list.children[index];
+      if (row) {
+        row.classList.add("active");
+        row.setAttribute("aria-selected", "true");
+        input.setAttribute("aria-activedescendant", row.id);
+        row.scrollIntoView({ block: "nearest" });
+      } else {
+        input.removeAttribute("aria-activedescendant");
+      }
+      syncActions();
+      resetFeedback();
+    }
+
+    function viewMatch() {
+      if (!busy && matches[active]) openAccountFromModal(matches[active]);
+    }
+
+    function render(selectedId = null) {
+      const terms = searchTerms(input.value);
       matches = state.entries.filter((entry) => {
         if (origin && !matchesSite(entry.url, origin)) return false;
-        const text = searchText(entry);
-        return terms.every((term) => text.includes(term));
+        return matchesSearch(entry, terms);
       });
       const recent = new Map(state.recentIds.map((id, i) => [id, i]));
       matches.sort((a, b) => (recent.get(a.id) ?? 10) - (recent.get(b.id) ?? 10));
-      active = 0;
-      syncActions();
+      clear.classList.toggle("hidden", !input.value);
       list.replaceChildren();
       list.scrollTop = 0;
       $("quick-count").textContent = matches.length ? `${matches.length} 条记录` : "没有匹配的账号";
       matches.forEach((entry, index) => {
         const row = document.createElement("button");
         row.type = "button";
-        row.className = index ? "account-card" : "account-card active";
+        row.className = "account-card";
+        row.id = "quick-item-" + index;
+        row.tabIndex = -1;
+        row.setAttribute("role", "option");
+        row.setAttribute("aria-selected", "false");
         row.innerHTML = `
           <span class="card-avatar">${escapeHtml(pickAvatarLabel(entry))}</span>
           <div class="card-main">
@@ -1182,12 +1307,27 @@
             <div class="card-username">${escapeHtml([entry.username, entry.platform, entry.category].filter(Boolean).join(" · "))}</div>
           </div>
           ${recent.has(entry.id) ? '<span class="quick-hint">最近使用</span>' : ""}`;
-        row.addEventListener("click", () => openAccountFromModal(entry));
+        row.addEventListener("click", () => {
+          if (busy) return;
+          selectMatch(index);
+          if (singleUse) viewMatch();
+          else input.focus({ preventScroll: true });
+        });
+        if (!singleUse) row.addEventListener("dblclick", viewMatch);
         list.appendChild(row);
       });
+      const index = selectedId ? matches.findIndex(entry => entry.id === selectedId) : 0;
+      selectMatch(Math.max(index, 0));
     }
 
-    input.addEventListener("input", render);
+    details.addEventListener("click", viewMatch);
+    clear.addEventListener("click", () => {
+      input.value = "";
+      render();
+      input.focus();
+    });
+    input.addEventListener("input", () => render());
+    input.addEventListener("entrieschange", () => render(matches[active]?.id));
     input.addEventListener("keydown", (ev) => {
       if (ev.isComposing) return;
       if ((isMac ? ev.metaKey : ev.ctrlKey) && !ev.shiftKey && !ev.altKey) {
@@ -1202,15 +1342,11 @@
       if (!list.children.length) return;
       if (ev.key === "Enter") {
         ev.preventDefault();
-        list.children[active].click();
+        viewMatch();
       } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
         ev.preventDefault();
-        list.children[active].classList.remove("active");
-        const count = list.children.length;
-        active = (active + (ev.key === "ArrowDown" ? 1 : -1) + count) % count;
-        list.children[active].classList.add("active");
-        syncActions();
-        list.children[active].scrollIntoView({ block: "nearest" });
+        const count = matches.length;
+        selectMatch((active + (ev.key === "ArrowDown" ? 1 : -1) + count) % count);
       }
     });
     render();
@@ -1218,7 +1354,7 @@
   }
 
   function openAccountFromModal(entry) {
-    if (state.mode === "edit" && !window.confirm("打开账号将放弃当前未保存的编辑，继续吗？")) return;
+    if (!confirmEditorDiscard("打开账号")) return;
     rememberEntry(entry);
     closeModal(false);
     state.filterType = "all";
@@ -1403,17 +1539,27 @@
   }
 
   function getFilteredEntries() {
-    const q = state.searchQuery.trim().toLowerCase();
+    const terms = searchTerms(state.searchQuery);
     const entries = state.entries.filter((entry) => {
       if (state.filterType === "expiry" && !needsReminder(entry)) return false;
       if (state.filterType === "favorite" && !entry.favorite) return false;
       if (state.filterType === "category" && entry.category !== state.filterCategory) return false;
       if (state.filterTag && !(entry.tags || []).includes(state.filterTag)) return false;
 
-      return !q || searchText(entry).includes(q);
+      return matchesSearch(entry, terms);
     });
     if (state.filterType === "expiry") entries.sort((a, b) => a.expires_on.localeCompare(b.expires_on));
     return entries;
+  }
+
+  // Only user navigation cancels a pending editor request. Background repaints do not.
+  function selectFilter(type, category = "", tag = "") {
+    state.viewRevision++;
+    state.filterType = type;
+    state.filterCategory = category;
+    state.filterTag = tag;
+    if (state.mode === "view") stopTotpTimer();
+    renderWorkspace();
   }
 
   function renderWorkspace() {
@@ -1479,18 +1625,7 @@
           if (act === "delete") openDeleteCategoryModal(cat, catCountMap[cat] || 0);
           return;
         }
-        state.filterType = "category";
-        state.filterCategory = cat;
-        state.filterTag = "";
-        const filtered = getFilteredEntries();
-        if (!filtered.some((e) => e.id === state.selectedId)) {
-          state.selectedId = filtered.length ? filtered[0].id : null;
-        }
-        if (state.mode === "view") {
-          state.revealedSecrets.clear();
-          stopTotpTimer();
-        }
-        renderWorkspace();
+        selectFilter("category", cat);
       });
       catUl.appendChild(li);
     });
@@ -1536,13 +1671,8 @@
         btn.className = `tag-pill${state.filterTag === tag ? " active" : ""}`;
         btn.textContent = `${tag} · ${cnt}`;
         btn.addEventListener("click", () => {
-          if (state.filterType === "health") state.filterType = "all";
-          state.filterTag = state.filterTag === tag ? "" : tag;
-          const filtered = getFilteredEntries();
-          if (!filtered.some((e) => e.id === state.selectedId)) {
-            state.selectedId = filtered.length ? filtered[0].id : null;
-          }
-          renderWorkspace();
+          const type = state.filterType === "health" ? "all" : state.filterType;
+          selectFilter(type, state.filterCategory, state.filterTag === tag ? "" : tag);
         });
         tagCloud.appendChild(btn);
       });
@@ -1550,9 +1680,9 @@
   }
 
   function selectAccount(id) {
+    state.viewRevision++;
     state.selectedId = id;
     state.mode = "view";
-    state.revealedSecrets.clear();
     stopTotpTimer();
     renderAccountList();
     renderRightPane();
@@ -1560,6 +1690,11 @@
 
   function renderAccountList() {
     const filtered = getFilteredEntries();
+    // List and detail must stay on the same account after any search, filter or write.
+    if (state.mode === "view" && !filtered.some(entry => entry.id === state.selectedId)) {
+      state.selectedId = filtered[0]?.id || null;
+      stopTotpTimer();
+    }
     let label = "全部账号";
     if (state.filterType === "favorite") label = "⭐ 星标常用";
     if (state.filterType === "expiry") label = "到期提醒";
@@ -1580,10 +1715,14 @@
       }
       listEl.innerHTML = `
         <div class="list-empty-hint">
-          当前筛选下没有匹配的账号记录<br/>
-          点击右上角 <strong>+ 新建账号</strong> 添加
-        </div>
-      `;
+          ${state.entries.length ? "当前条件下没有匹配的账号" : "密码库中还没有账号"}
+          ${state.entries.length ? '<br><button class="link-btn" id="reset-list" type="button">清除筛选，查看全部账号</button>' : ""}
+        </div>`;
+      $("reset-list")?.addEventListener("click", () => {
+        clearSearch();
+        selectFilter("all");
+        $("search-input").focus();
+      });
       return;
     }
 
@@ -1608,23 +1747,23 @@
           ${tagsHtml ? `<div class="card-tags">${tagsHtml}</div>` : ""}
         </div>
       `;
-      card.addEventListener("click", () => {
+      card.addEventListener("click", () => beforeLeavingEditor(() => {
         if (state.filterType === "health") {
           state.filterType = "all";
           renderSidebar();
         }
         selectAccount(entry.id);
-      });
+      }));
       listEl.appendChild(card);
     });
   }
 
   async function openEditorById(entryId, isDuplicate = false, focusFieldId = "field-title", suggestedUrl = "") {
-    const entries = state.entries;
-    const res = await api().get_entry_for_edit(entryId);
-    if (state.lockingInProgress || state.entries !== entries) return;
-    if (!res || !res.ok || !res.entry) {
-      showToast((res && res.error) || "读取账号加密详情失败", "error");
+    const request = ++state.viewRevision;
+    const res = await sessionResult(api().get_entry_for_edit(entryId));
+    if (!res || request !== state.viewRevision) return;
+    if (!res.ok) {
+      showToast(res.error, "error");
       return;
     }
     if (suggestedUrl && !res.entry.url) res.entry.url = suggestedUrl;
@@ -1854,11 +1993,9 @@
       btn.addEventListener("click", () => {
         const targetId = btn.getAttribute("data-id");
         state.selectedId = targetId;
-        state.filterType = "all";
+        clearSearch();
         state.mode = "view";
-        state.revealedSecrets.clear();
-        stopTotpTimer();
-        renderWorkspace();
+        selectFilter("all");
       });
     });
 
@@ -1871,14 +2008,30 @@
     });
   }
 
-  function renderRightPane() {
+  async function updateEntryFromDetail(write, successMessage = "", mode = "abort") {
+    const res = await workspaceResult(write(mode), successMessage);
+    if (!res) return;
+    if (res.conflict) {
+      return openConflictModal(res, choice => updateEntryFromDetail(write, successMessage, choice));
+    }
+    if (!res.ok) return showToast(res.error, "error");
+    if (successMessage) showToast(successMessage);
+    syncVaultData(res);
+    renderWorkspace();
+  }
+
+  // Only a reveal/hide toggle on this exact detail view may reuse decrypted values.
+  function renderRightPane(revealed = new Map()) {
     const emptyEl = $("detail-empty");
     const viewEl = $("detail-view");
     const healthEl = $("health-view");
     const editorEl = $("entry-editor");
 
+    if (state.mode === "edit" || state.filterType === "health" || !state.selectedId) {
+      viewEl.replaceChildren();
+      delete viewEl.dataset.entryId;
+    }
     if (state.mode === "edit") {
-      stopTotpTimer();
       emptyEl.classList.add("hidden");
       viewEl.classList.add("hidden");
       if (healthEl) healthEl.classList.add("hidden");
@@ -1905,11 +2058,19 @@
     const entry = state.entries.find((e) => e.id === state.selectedId);
     if (!entry) {
       stopTotpTimer();
+      const filtered = state.entries.length > 0;
+      emptyEl.querySelector("h3").textContent = filtered ? "没有符合当前条件的账号" : "添加你的第一个账号";
+      emptyEl.querySelector("p").textContent = filtered
+        ? "可以修改搜索关键词、切换分类，或在当前分类下新建账号。"
+        : "可以直接新建，或在「设置 → 导入 / 导出」从 CSV 导入。";
+      $("btn-empty-new").textContent = filtered ? "+ 新建账号" : "+ 新建第一个账号";
       emptyEl.classList.remove("hidden");
       viewEl.classList.add("hidden");
       return;
     }
 
+    if (viewEl.dataset.entryId !== entry.id) viewEl.parentElement.scrollTop = 0;
+    viewEl.dataset.entryId = entry.id;
     emptyEl.classList.add("hidden");
     viewEl.classList.remove("hidden");
 
@@ -1917,9 +2078,9 @@
     const hasTotp = Boolean(entry.has_totp);
     const hasTwoFa = Boolean(entry.has_two_fa || entry.two_fa_recovery);
 
-    const isPwdShown = state.revealedSecrets.has("password");
-    const isTotpSeedShown = state.revealedSecrets.has("totp_secret");
-    const is2faShown = state.revealedSecrets.has("recovery_text");
+    const isPwdShown = revealed.has("password");
+    const isTotpSeedShown = revealed.has("totp_secret");
+    const is2faShown = revealed.has("recovery_text");
     const codeStatus = entry.recovery_code_used;
 
     const tagsRowHtml =
@@ -1938,7 +2099,7 @@
             <div class="field-value selectable">${escapeHtml(v)}</div>
           </div>
           <div class="field-ops">
-            <button type="button" class="btn btn-ghost btn-xs copy-trigger" data-copy="${escapeHtml(v)}" data-secret="0">复制</button>
+            <button type="button" class="btn btn-ghost btn-xs copy-trigger" data-copy="${escapeHtml(v)}">复制</button>
           </div>
         </div>`
       )
@@ -1946,15 +2107,11 @@
 
     const cachedTotp =
       state.totpState && state.totpState.entryId === entry.id ? state.totpState : null;
-    const showLiveTotp = Boolean(
-      hasTotp || (cachedTotp && !cachedTotp.noTotp && (cachedTotp.code || cachedTotp.error))
-    );
-
-    const totpRowHtml = showLiveTotp
+    const totpRowHtml = hasTotp
       ? `
         <div class="field-row" id="totp-live-row">
           <div class="field-meta">
-            <div class="field-label">双重认证动态验证码 (TOTP · RFC 6238)</div>
+            <div class="field-label" title="TOTP · RFC 6238">动态验证码</div>
             <div class="totp-live-wrap">
               <span class="totp-code-display selectable" id="totp-code-val">••• •••</span>
               <span class="totp-countdown-pill" id="totp-countdown-val">计算中...</span>
@@ -1965,7 +2122,7 @@
             ${
               isTotpSeedShown
                 ? `<div class="field-value mono selectable" style="margin-top:6px;font-size:12px;color:var(--text-secondary)">密钥种子：${escapeHtml(
-                    state.revealedSecrets.get("totp_secret")
+                    revealed.get("totp_secret")
                   )}</div>`
                 : ""
             }
@@ -1989,7 +2146,7 @@
         .map((qa, idx) => {
           const key = `qa_${idx}`;
           const hasAns = Boolean(qa.has_answer || qa.answer);
-          const shown = state.revealedSecrets.has(key);
+          const shown = revealed.has(key);
           return `
             <div class="field-row">
               <div class="field-meta">
@@ -1997,7 +2154,7 @@
                 <div class="field-value mono selectable">${
                   hasAns
                     ? shown
-                      ? escapeHtml(state.revealedSecrets.get(key))
+                      ? escapeHtml(revealed.get(key))
                       : "••••••••••••"
                     : "<span style='color:var(--text-muted)'>未填写答案</span>"
                 }</div>
@@ -2021,7 +2178,7 @@
             <div class="field-meta">
               <div class="field-label">其他双重认证信息</div>
               <div class="field-value mono selectable" style="white-space:pre-wrap">${
-                is2faShown ? escapeHtml(state.revealedSecrets.get("recovery_text")) : "••••-••••-••••-••••"
+                is2faShown ? escapeHtml(revealed.get("recovery_text")) : "••••-••••-••••-••••"
               }</div>
             </div>
             <div class="field-ops">
@@ -2034,11 +2191,11 @@
 
       const codesHtml = codeStatus.map((used, index) => {
         const key = `recovery:${index}`;
-        const shown = state.revealedSecrets.has(key);
+        const shown = revealed.has(key);
         return `<div class="field-row">
           <div class="field-meta">
             <div class="field-label">恢复码 ${index + 1} · ${used ? "已使用" : "可用"}</div>
-            <div class="field-value mono selectable">${shown ? escapeHtml(state.revealedSecrets.get(key)) : "••••-••••"}</div>
+            <div class="field-value mono selectable">${shown ? escapeHtml(revealed.get(key)) : "••••-••••"}</div>
           </div>
           <div class="field-ops">
             <button type="button" class="btn btn-ghost btn-xs reveal-trigger" data-field-key="${key}">${shown ? "隐藏" : "显示"}</button>
@@ -2062,11 +2219,11 @@
 
     const privateRows = entry.private_field_names.map((name) => {
       const key = "private:" + name;
-      const shown = state.revealedSecrets.has(key);
+      const shown = revealed.has(key);
       return `<div class="field-row">
         <div class="field-meta">
           <div class="field-label">${escapeHtml(name)}</div>
-          <div class="field-value mono selectable" style="white-space:pre-wrap">${shown ? escapeHtml(state.revealedSecrets.get(key)) : "••••••••"}</div>
+          <div class="field-value mono selectable" style="white-space:pre-wrap">${shown ? escapeHtml(revealed.get(key)) : "••••••••"}</div>
         </div>
         <div class="field-ops">
           <button type="button" class="btn btn-ghost btn-xs reveal-trigger" data-field-key="${escapeHtml(key)}">${shown ? "隐藏" : "显示"}</button>
@@ -2099,7 +2256,7 @@
           </button>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-detail-duplicate" title="基于此账号复制新建一条记录">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
-            <span>复制账号</span>
+            <span>创建副本</span>
           </button>
           <button type="button" class="btn btn-primary btn-sm" id="btn-detail-edit">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
@@ -2121,18 +2278,18 @@
                   <div class="field-value mono selectable">${escapeHtml(entry.username)}</div>
                 </div>
                 <div class="field-ops">
-                  <button type="button" class="btn btn-ghost btn-xs copy-trigger" data-copy="${escapeHtml(entry.username)}" data-secret="0">复制账号</button>
+                  <button type="button" class="btn btn-ghost btn-xs copy-trigger" id="btn-copy-username" data-copy="${escapeHtml(entry.username)}">复制账号</button>
                 </div>
               </div>`
             : ""
         }
         <div class="field-row">
           <div class="field-meta">
-            <div class="field-label">登录密码（按需解密 · AES-256-GCM 上下文绑定加密）</div>
+            <div class="field-label" title="AES-256-GCM 加密，按需解密">登录密码</div>
             <div class="field-value mono selectable">${
               hasPassword
                 ? isPwdShown
-                  ? escapeHtml(state.revealedSecrets.get("password"))
+                  ? escapeHtml(revealed.get("password"))
                   : "••••••••••••••••"
                 : "<span style='color:var(--text-muted)'>未设置密码</span>"
             }</div>
@@ -2155,7 +2312,7 @@
                   <div class="field-value mono selectable">${escapeHtml(entry.phone)}</div>
                 </div>
                 <div class="field-ops">
-                  <button type="button" class="btn btn-ghost btn-xs copy-trigger" data-copy="${escapeHtml(entry.phone)}" data-secret="0">复制</button>
+                  <button type="button" class="btn btn-ghost btn-xs copy-trigger" data-copy="${escapeHtml(entry.phone)}">复制</button>
                 </div>
               </div>`
             : ""
@@ -2168,7 +2325,7 @@
                   <div class="field-value mono selectable">${escapeHtml(entry.recovery_email)}</div>
                 </div>
                 <div class="field-ops">
-                  <button type="button" class="btn btn-ghost btn-xs copy-trigger" data-copy="${escapeHtml(entry.recovery_email)}" data-secret="0">复制</button>
+                  <button type="button" class="btn btn-ghost btn-xs copy-trigger" data-copy="${escapeHtml(entry.recovery_email)}">复制</button>
                 </div>
               </div>`
             : ""
@@ -2183,7 +2340,7 @@
                   </div>
                 </div>
                 <div class="field-ops">
-                  <button type="button" class="btn btn-ghost btn-xs copy-trigger" data-copy="${escapeHtml(entry.url)}" data-secret="0">复制链接</button>
+                  <button type="button" class="btn btn-ghost btn-xs copy-trigger" data-copy="${escapeHtml(entry.url)}">复制链接</button>
                 </div>
               </div>`
             : ""
@@ -2219,27 +2376,20 @@
       </div>
     `;
 
-    if (showLiveTotp) {
-      if (cachedTotp && (cachedTotp.code || cachedTotp.error)) {
-        syncTotpDomElements();
-        ensureTotpInterval(entry.id);
-      } else {
-        startTotpLoop(entry.id);
+    if (hasTotp) {
+      if (cachedTotp?.error) syncTotpDomElements();
+      else if (cachedTotp) tickTotp();
+      else {
+        stopTotpTimer();
+        refreshTotpFromBackend(entry.id);
       }
     } else {
       stopTotpTimer();
     }
 
     // Bind detail button actions
-    $("btn-detail-fav").addEventListener("click", async () => {
-      const doToggle = async (mode = "abort") => {
-        const res = await sessionResult(api().toggle_favorite(entry.id, mode));
-        if (!res) return;
-        if (res.conflict) return openConflictModal(res, doToggle);
-        if (res.ok) applyUnlockedState(res, entry.id);
-        else showToast(res.error || "更新星标失败", "error");
-      };
-      await doToggle("abort");
+    $("btn-detail-fav").addEventListener("click", () => {
+      updateEntryFromDetail(mode => api().toggle_favorite(entry.id, mode));
     });
 
     $("btn-detail-duplicate").addEventListener("click", () => openEditorById(entry.id, true));
@@ -2250,19 +2400,6 @@
       state.selectedContact = providerKey(entry.login_via);
       openBindings();
     });
-
-    const copyTotpBtn = $("btn-copy-totp");
-    if (copyTotpBtn) {
-      copyTotpBtn.addEventListener("click", async () => {
-        const res = await api().copy_entry_totp(entry.id, 30);
-        if (res && res.ok) {
-          rememberEntry(entry);
-          showToast("动态验证码已复制（已屏蔽剪贴板历史，30 秒后自动清空）", "success");
-        } else {
-          showToast((res && res.error) || "复制动态码失败", "error");
-        }
-      });
-    }
 
     viewEl.querySelectorAll(".open-url-trigger").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -2278,18 +2415,19 @@
     });
 
     viewEl.querySelectorAll(".reveal-trigger").forEach((btn) => {
+      const key = btn.dataset.fieldKey;
+      btn.setAttribute("aria-pressed", String(revealed.has(key)));
       btn.addEventListener("click", async () => {
-        const key = btn.getAttribute("data-field-key");
-        if (state.revealedSecrets.has(key)) {
-          state.revealedSecrets.delete(key);
-          renderRightPane();
+        if (revealed.has(key)) {
+          revealed.delete(key);
+          renderRightPane(revealed);
           return;
         }
         const res = await api().reveal_entry_secret(entry.id, key);
-        if (!btn.isConnected || state.mode !== "view" || state.lockingInProgress) return;
+        if (!btn.isConnected || state.selectedId !== entry.id || state.mode !== "view" || state.lockingInProgress) return;
         if (res && res.ok) {
-          state.revealedSecrets.set(key, res.value || "");
-          renderRightPane();
+          revealed.set(key, res.value || "");
+          renderRightPane(revealed);
         } else {
           showToast((res && res.error) || "解密失败", "error");
         }
@@ -2298,38 +2436,49 @@
 
     viewEl.querySelectorAll(".mark-recovery").forEach((btn) => {
       const index = Number(btn.dataset.index);
-      const mark = async (mode = "abort") => {
-        const res = await sessionResult(api().mark_recovery_code(entry.id, index, !codeStatus[index], mode));
-        if (!res) return;
-        if (res.conflict) return openConflictModal(res, mark);
-        if (res.ok) applyUnlockedState(res, entry.id);
-        else showToast(res.error, "error");
-      };
-      btn.addEventListener("click", () => mark());
-    });
-
-    viewEl.querySelectorAll(".secret-copy-trigger").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const key = btn.getAttribute("data-field-key");
-        const res = await api().copy_entry_secret(entry.id, key, 30);
-        if (res && res.ok) {
-          rememberEntry(entry);
-          showToast("敏感凭据已直接从后端复制（不经前端缓存，30 秒后自动清空）", "success");
-        } else {
-          showToast((res && res.error) || "复制失败", "error");
-        }
+      btn.addEventListener("click", () => {
+        updateEntryFromDetail(mode => api().mark_recovery_code(entry.id, index, !codeStatus[index], mode));
       });
     });
 
-    viewEl.querySelectorAll(".copy-trigger").forEach((btn) => {
+    let resetCopy;
+    let copying = false;
+    viewEl.querySelectorAll(".secret-copy-trigger, .copy-trigger, #btn-copy-totp").forEach((btn) => {
+      const label = btn.textContent;
+      const isCode = btn.id === "btn-copy-totp";
+      const field = btn.dataset.fieldKey;
+      const sensitive = isCode || field || btn.id === "btn-copy-username";
+      if (sensitive) btn.title = "复制后 30 秒自动清空剪贴板";
       btn.addEventListener("click", async () => {
-        const val = btn.getAttribute("data-copy");
-        const res = await api().copy_to_clipboard(val, 0, false);
-        if (res.ok) {
+        if (copying) return;
+        copying = true;
+        try {
+          const pending = isCode ? api().copy_entry_totp(entry.id, 30)
+            : field ? api().copy_entry_secret(entry.id, field, 30)
+            : api().copy_to_clipboard(btn.dataset.copy, sensitive ? 30 : 0, sensitive);
+          const result = await sessionResult(pending);
+          if (!result || !btn.isConnected) return;
+          if (!result.ok) throw new Error(result.error);
           rememberEntry(entry);
-          showToast("已复制到剪贴板", "success");
-        } else {
-          showToast(res.error || "复制失败", "error");
+          resetCopy?.();
+          btn.style.minWidth = btn.offsetWidth + "px";
+          btn.classList.add("did-copy");
+          btn.textContent = "已复制";
+          const timer = setTimeout(() => resetCopy(), 2000);
+          resetCopy = () => {
+            clearTimeout(timer);
+            btn.textContent = label;
+            btn.classList.remove("did-copy");
+            btn.style.removeProperty("min-width");
+            resetCopy = null;
+          };
+          const copied = label === "复制" ? "内容" : label.slice(2);
+          const hint = isCode ? `复制时剩余 ${result.remaining} 秒` : sensitive ? "30 秒后自动清空" : "";
+          showToast(copied + "已复制" + (hint ? "，" + hint : ""), "success", "copy");
+        } catch (error) {
+          if (btn.isConnected) showToast(error.message || "复制失败", "error");
+        } finally {
+          copying = false;
         }
       });
     });
@@ -2359,7 +2508,7 @@
       <input type="text" class="qa-a-input" placeholder="密保答案（落盘自动加密）" value="${escapeHtml(answer)}" />
       <button type="button" class="icon-btn btn-remove-qa" title="移除此条">✕</button>
     `;
-    row.querySelector(".btn-remove-qa").addEventListener("click", () => row.remove());
+    row.querySelector(".btn-remove-qa").addEventListener("click", () => { row.remove(); markEditorChanged(); });
     container.appendChild(row);
   }
 
@@ -2394,7 +2543,7 @@
       input.required = false;
       input.placeholder = "选填，空白项不保存";
     }
-    row.querySelector("button").addEventListener("click", () => row.remove());
+    row.querySelector("button").addEventListener("click", () => { row.remove(); markEditorChanged(); });
     $("private-rows").appendChild(row);
     if (!name) row.querySelector("input").focus();
   }
@@ -2447,6 +2596,7 @@
         if (idx >= 0) list.splice(idx, 1);
         else list.push(tag);
         $("field-tags").value = list.join(", ");
+        markEditorChanged();
         syncPresetTagHighlights();
       });
 
@@ -2478,9 +2628,96 @@
     });
   }
 
+  function markEditorChanged() {
+    state.viewRevision++;
+    const editor = state.editorSession;
+    if (!editor || editor.dirty) return;
+    editor.dirty = true;
+    $("editor-status").textContent = "有未保存的修改";
+  }
+
+  function setEditorSaving(saving) {
+    const editor = state.editorSession;
+    editor.saving = saving;
+    $("entry-editor").inert = saving;
+    $("btn-save-entry").disabled = saving;
+    $("btn-cancel-edit").disabled = saving;
+    $("btn-save-entry").textContent = saving ? "正在保存…" : "保存账号";
+  }
+
+  function finishEditing() {
+    state.viewRevision++;
+    state.mode = "view";
+    renderAccountList();
+    renderRightPane();
+  }
+
+  function beforeLeavingEditor(next, allowSave = true) {
+    const editor = state.editorSession;
+    if (editor?.saving) return showToast("正在保存账号，请稍候");
+    if (!editor?.dirty) return next();
+    const buttons = [
+      { label: "继续编辑", onClick: () => {
+        closeModal();
+        editor.lastField?.focus();
+      } },
+      { label: "放弃修改", className: "btn-danger-ghost", onClick: () => {
+        closeModal();
+        finishEditing();
+        if (allowSave) next();
+      } },
+    ];
+    if (allowSave) buttons.push({
+      label: "保存并继续", className: "btn-primary", onClick: () => {
+        closeModal();
+        if ($("entry-editor").reportValidity()) saveEditor(next);
+      },
+    });
+    openModal({
+      title: allowSave ? "离开前保存修改？" : "放弃本次修改？",
+      bodyHtml: '<p id="unsaved-editor">当前账号有未保存的修改。放弃后，这些修改将无法恢复。</p>',
+      footerButtons: buttons,
+    });
+    $("modal-footer").firstChild.focus();
+  }
+
+  // Keep the current dialog and its inputs intact when a nested operation is cancelled.
+  function confirmEditorDiscard(action) {
+    if (state.editorSession?.saving) {
+      showToast("正在保存账号，请稍候");
+      return false;
+    }
+    return !state.editorSession?.dirty || window.confirm(`${action}会放弃未保存的编辑，继续吗？`);
+  }
+
+  function revealSavedEntry(saved) {
+    let adjusted = false;
+    if (!matchesSearch(saved, searchTerms(state.searchQuery))) {
+      clearSearch();
+      adjusted = true;
+    }
+    if (state.filterTag && !saved.tags.includes(state.filterTag)) {
+      state.filterTag = "";
+      adjusted = true;
+    }
+    if (state.filterType === "category" && state.filterCategory !== saved.category) {
+      state.filterCategory = saved.category;
+      adjusted = true;
+    } else if ((state.filterType === "favorite" && !saved.favorite) ||
+               (state.filterType === "expiry" && !needsReminder(saved))) {
+      state.filterType = "all";
+      adjusted = true;
+    }
+    return adjusted;
+  }
+
   function openEditor(entry = null, isDuplicate = false, focusFieldId = "field-title") {
+    state.viewRevision++;
     state.mode = "edit";
-    state.editorSession = Symbol();
+    const editor = { dirty: false, saving: false, lastField: null };
+    state.editorSession = editor;
+    setEditorSaving(false);
+    $("editor-status").textContent = "";
     const hasSource = Boolean(entry);
     const isEdit = hasSource && !isDuplicate;
     $("editor-heading").textContent = isDuplicate
@@ -2509,7 +2746,7 @@
     $("field-tags").value = hasSource ? (entry.tags || []).join(", ") : state.filterTag || "";
     $("field-username").value = hasSource ? entry.username || "" : "";
     $("field-password").value = hasSource ? entry.password || "" : "";
-    $("field-password").type = "password";
+    showPassword($("field-password"), false);
     $("field-phone").value = hasSource ? entry.phone || "" : "";
     $("field-recovery-email").value = hasSource ? entry.recovery_email || "" : "";
     $("field-login-via").value = hasSource ? entry.login_via : "";
@@ -2532,7 +2769,6 @@
     for (const [name, value] of Object.entries(fields)) {
       if (name !== "私密备注") addPrivateRow(name, value);
     }
-    $("inline-pwgen-box").classList.add("hidden");
 
     const qaContainer = $("qa-rows-container");
     qaContainer.innerHTML = "";
@@ -2543,7 +2779,9 @@
     updateEditorTotpPreview();
     renderPresetTagsBar();
     renderRightPane();
+    document.querySelector(".editor-body").scrollTop = 0;
     setTimeout(() => {
+      if (state.editorSession !== editor || !$("modal-overlay").classList.contains("hidden")) return;
       const targetEl = $(focusFieldId) || $("field-title");
       if (targetEl) {
         targetEl.focus();
@@ -2586,6 +2824,7 @@
             const notes = $("field-private-notes");
             notes.value = [notes.value, $("field-notes").value].filter(Boolean).join("\n\n");
             $("field-notes").value = "";
+            markEditorChanged();
             closeModal();
             notes.focus();
           },
@@ -2606,8 +2845,13 @@
     });
   }
 
-  async function submitEditorForm(ev) {
-    ev.preventDefault();
+  async function saveEditor(afterSave = null) {
+    const editor = state.editorSession;
+    if (!editor || editor.saving) return;
+    if (!$("field-title").value.trim()) {
+      $("field-title").focus();
+      return showToast("请填写账号名称，不能只输入空格", "error");
+    }
     const qaRows = [];
     document.querySelectorAll("#qa-rows-container .qa-edit-row").forEach((row) => {
       const q = row.querySelector(".qa-q-input").value.trim();
@@ -2620,6 +2864,10 @@
       const name = row.querySelector("input").value.trim();
       const value = row.querySelector("textarea");
       if (!value.required && !value.value) continue;
+      if (name.includes("**")) {
+        row.querySelector("input").focus();
+        return showToast("私密字段名不能包含连续两个星号", "error");
+      }
       if (!name || name === "私密备注" || privateFields.has(name)) {
         showToast("请使用不重复的字段名，「私密备注」为保留名称", "error");
         row.querySelector("input").focus();
@@ -2653,8 +2901,19 @@
     };
 
     const doSave = async (mode = "abort", allowRiskyNotes = false) => {
-      const res = await sessionResult(api().save_entry(payload, mode, allowRiskyNotes));
-      if (!res) return;
+      if (state.editorSession !== editor || editor.saving) return;
+      state.viewRevision++;
+      setEditorSaving(true);
+      let res;
+      try {
+        res = await sessionResult(api().save_entry(payload, mode, allowRiskyNotes));
+      } catch (error) {
+        if (state.editorSession === editor) showToast("保存失败 · " + error.message, "error");
+        return;
+      } finally {
+        if (state.editorSession === editor) setEditorSaving(false);
+      }
+      if (!res || state.editorSession !== editor) return;
       if (res.notes_warning) {
         return openNotesRiskModal(res.risks, () => doSave(mode, true));
       }
@@ -2663,18 +2922,19 @@
       }
       if (!res.ok) {
         showToast(res.error || "保存失败", "error");
+        if (res.error_field === "expires_on") $("field-expires").focus();
         return;
       }
-      showToast(
-        mode === "merge" || typeof mode === "object"
-          ? "已合并选定的修改并加密保存至本地 .md 文件"
-          : "已加密保存并更新至本地 .md 文件",
-        "success"
-      );
+      const saved = res.entries.find(entry => entry.id === res.saved_id);
+      const adjusted = saved && revealSavedEntry(saved);
       applyUnlockedState(res, res.saved_id);
+      const verb = mode === "merge" || typeof mode === "object" ? "已合并并保存" : "已保存账号";
+      showToast(adjusted ? verb + "，已调整筛选以显示该账号" : verb, "success", "save");
+      $("account-list").querySelector(".active")?.scrollIntoView({ block: "nearest" });
+      if (afterSave) afterSave();
     };
 
-    await doSave("abort", false);
+    await doSave();
   }
 
   function confirmDeleteEntry(entry) {
@@ -2688,21 +2948,9 @@
         {
           label: "确认删除",
           className: "btn-danger",
-          onClick: async () => {
+          onClick: () => {
             closeModal();
-            const doDelete = async (mode = "abort") => {
-              const res = await sessionResult(api().delete_entry(entry.id, mode));
-              if (!res) return;
-              if (res.conflict) return openConflictModal(res, doDelete);
-              if (res.ok) {
-                showToast("账号记录已删除", "info");
-                state.selectedId = null;
-                applyUnlockedState(res);
-              } else {
-                showToast(res.error || "删除失败", "error");
-              }
-            };
-            await doDelete("abort");
+            updateEntryFromDetail(mode => api().delete_entry(entry.id, mode), "账号记录已删除");
           },
         },
       ],
@@ -2728,7 +2976,7 @@
             const name = $("modal-cat-name").value.trim();
             if (!name) return showToast("请输入分类名称", "error");
             const doAddCat = async (mode = "abort") => {
-              const res = await sessionResult(api().add_category(name, mode));
+              const res = await workspaceResult(api().add_category(name, mode), `已添加分类「${name}」`);
               if (!res) return;
               if (res.conflict) return openConflictModal(res, doAddCat);
               if (!res.ok) return showToast(res.error, "error");
@@ -2769,8 +3017,9 @@
           onClick: async () => {
             const newName = $("modal-rename-cat").value.trim();
             if (!newName) return showToast("分类名称不能为空", "error");
+            if (!confirmEditorDiscard("重命名分类")) return;
             const doRename = async (mode = "abort") => {
-              const res = await sessionResult(api().rename_category(oldName, newName, mode));
+              const res = await workspaceResult(api().rename_category(oldName, newName, mode), "分类已重命名");
               if (!res) return;
               if (res.conflict) return openConflictModal(res, doRename);
               if (!res.ok) return showToast(res.error, "error");
@@ -2803,9 +3052,10 @@
           label: "确认移除",
           className: "btn-danger",
           onClick: async () => {
+            if (!confirmEditorDiscard("删除分类")) return;
             closeModal();
             const doDelCat = async (mode = "abort") => {
-              const res = await sessionResult(api().delete_category(catName, "未分类", mode));
+              const res = await workspaceResult(api().delete_category(catName, "未分类", mode), `分类「${catName}」已移除`);
               if (!res) return;
               if (res.conflict) return openConflictModal(res, doDelCat);
               if (res.ok) {
@@ -2827,62 +3077,97 @@
   }
 
   // ==================== PASSWORD GENERATOR & SETTINGS MODALS ====================
-  async function openStandalonePasswordModal() {
-    openModal({
-      title: "🎲 随机强密码生成器",
-      bodyHtml: `
-        <div class="pw-preview-box selectable" id="modal-pw-output">生成中...</div>
-        <div class="form-group">
-          <label>密码长度: <strong id="modal-pw-len-label">20</strong> 位</label>
-          <input type="range" id="modal-pw-len" min="8" max="64" value="20" style="width:100%" />
-        </div>
-        <div class="pwgen-row" style="margin-top:8px">
-          <label class="chk-inline"><input type="checkbox" id="m-pw-upper" checked /> 大写字母</label>
-          <label class="chk-inline"><input type="checkbox" id="m-pw-lower" checked /> 小写字母</label>
-          <label class="chk-inline"><input type="checkbox" id="m-pw-digits" checked /> 数字</label>
-          <label class="chk-inline"><input type="checkbox" id="m-pw-symbols" checked /> 特殊符号</label>
-          <label class="chk-inline"><input type="checkbox" id="m-pw-noamb" checked /> 排除易混淆字符(0O1lI)</label>
-        </div>
-      `,
-      footerButtons: [
-        { label: "关闭", className: "btn-ghost", onClick: closeModal },
-        {
-          label: "重新生成",
-          className: "btn-ghost",
-          onClick: () => refreshModalPassword(),
-        },
-        {
-          label: "复制密码",
-          className: "btn-primary",
-          onClick: async () => {
-            const val = $("modal-pw-output").textContent;
-            const result = await api().copy_to_clipboard(val, 30, true);
-            if (!result.ok) return showToast(result.error, "error");
-            showToast("强密码已复制（已屏蔽剪贴板历史，30 秒后自动清空）", "success");
-          },
-        },
-      ],
+  function openPasswordGenerator() {
+    const editor = state.editorSession;
+    if (editor?.saving) return;
+    const field = $("field-password");
+    const length = editor ? 18 : 20;
+    const buttons = [
+      { label: "关闭", onClick: closeModal },
+      { label: "重新生成", onClick: refresh },
+      { label: "复制密码", className: editor ? "btn-ghost" : "btn-primary", onClick: async () => {
+        const result = await sessionResult(api().copy_to_clipboard(output.textContent, 30, true));
+        if (!result || !output.isConnected) return;
+        if (!result.ok) return showToast(result.error, "error");
+        showToast("密码已复制，30 秒后自动清空", "success", "copy");
+      } },
+    ];
+    if (editor) buttons.push({
+      label: field.value ? "替换当前密码" : "填入登录密码",
+      className: "btn-primary",
+      onClick: () => {
+        if (state.editorSession !== editor) return;
+        field.value = output.textContent;
+        showPassword(field, false);
+        markEditorChanged();
+        closeModal();
+        field.focus();
+        showToast("已填入密码，保存账号后生效");
+      },
     });
 
-    async function refreshModalPassword() {
-      const output = $("modal-pw-output");
-      const len = parseInt($("modal-pw-len").value, 10);
-      $("modal-pw-len-label").textContent = len;
-      const res = await api().generate_random_password({
-        length: len,
+    openModal({
+      title: "密码生成器",
+      wide: true,
+      bodyHtml: `
+        <div class="pw-preview-box selectable" id="modal-pw-output" dir="ltr"></div>
+        <div class="form-group">
+          <label for="modal-pw-len">密码长度　<strong id="modal-pw-len-label">${length}</strong> 位</label>
+          <input type="range" id="modal-pw-len" min="8" max="64" value="${length}">
+        </div>
+        <div class="pwgen-row">
+          <label class="chk-inline"><input type="checkbox" id="m-pw-upper" checked> 大写字母</label>
+          <label class="chk-inline"><input type="checkbox" id="m-pw-lower" checked> 小写字母</label>
+          <label class="chk-inline"><input type="checkbox" id="m-pw-digits" checked> 数字</label>
+          <label class="chk-inline"><input type="checkbox" id="m-pw-symbols" checked> 特殊符号</label>
+          <label class="chk-inline"><input type="checkbox" id="m-pw-noamb" checked> 排除易混淆字符（0 O 1 l I |）</label>
+        </div>
+        <p id="pwgen-note" role="status"></p>`,
+      footerButtons: buttons,
+    });
+
+    const output = $("modal-pw-output");
+    const note = $("pwgen-note");
+    const controls = Array.from($("modal-footer").children).slice(1);
+    let request = 0;
+
+    async function refresh() {
+      const current = ++request;
+      const size = Number($("modal-pw-len").value);
+      $("modal-pw-len-label").textContent = size;
+      const options = {
+        length: size,
         use_upper: $("m-pw-upper").checked,
         use_lower: $("m-pw-lower").checked,
         use_digits: $("m-pw-digits").checked,
         use_symbols: $("m-pw-symbols").checked,
         exclude_ambiguous: $("m-pw-noamb").checked,
-      });
-      if (res.ok && output.isConnected) output.textContent = res.password;
+      };
+      controls.forEach(button => { button.disabled = true; });
+      output.textContent = "";
+      if (!(options.use_upper || options.use_lower || options.use_digits || options.use_symbols)) {
+        note.className = "failed";
+        note.textContent = "请至少选择一种字符类型。";
+        return;
+      }
+      note.className = "";
+      note.textContent = editor ? "这里只预览新密码，关闭窗口会保留原来的输入。" : "密码仅在本机生成，复制后 30 秒自动清空。";
+      try {
+        const res = await api().generate_random_password(options);
+        if (!output.isConnected || current !== request) return;
+        if (!res.ok) throw new Error(res.error);
+        output.textContent = res.password;
+        controls.forEach(button => { button.disabled = false; });
+      } catch (error) {
+        if (!output.isConnected || current !== request) return;
+        note.className = "failed";
+        note.textContent = "生成失败 · " + error.message;
+        controls[0].disabled = false;
+      }
     }
 
-    ["modal-pw-len", "m-pw-upper", "m-pw-lower", "m-pw-digits", "m-pw-symbols", "m-pw-noamb"].forEach(
-      (id) => $(id).addEventListener("input", refreshModalPassword)
-    );
-    await refreshModalPassword();
+    $("modal-body").querySelectorAll("input").forEach(input => input.addEventListener("input", refresh));
+    refresh();
   }
 
   function openChangeMasterPasswordModal() {
@@ -2921,8 +3206,9 @@
             if (!oldP || !newP) return showToast("请填写完整密码信息", "error");
             if (newP.length < 8) return showToast("新主密码长度至少需要 8 个字符", "error");
             if (newP !== cfmP) return showToast("两次输入的新主密码不一致", "error");
+            if (!confirmEditorDiscard("修改主密码")) return;
             const doRotate = async (mode = "abort") => {
-              const res = await sessionResult(api().change_master_password(oldP, newP, mode));
+              const res = await workspaceResult(api().change_master_password(oldP, newP, mode), "主密码已更新，快捷解锁需重新开启");
               if (!res) return;
               if (res.conflict) return openConflictModal(res, doRotate);
               if (!res.ok) return showToast(res.error || "修改失败", "error");
@@ -2955,7 +3241,6 @@
       const res = await sessionResult(api().unlock_with_device());
       if (!res) return;
       if (!res.ok) throw new Error(res.error);
-      $("unlock-password").value = "";
       applyUnlockedState(res);
     } catch (err) {
       $("unlock-error").textContent = err.message;
@@ -3211,11 +3496,13 @@
           { label: "取消", onClick: () => showSnapshotChanges(item, preview, entryId) },
           { label: "确认恢复", className: change ? "btn-primary" : "btn-danger", onClick: async () => {
             const panel = $("restore-confirm");
-            const entries = state.entries;
             const submit = $("modal-footer").lastElementChild;
             submit.disabled = true;
-            const result = await api().restore_backup(item.filename, change ? change.id : "", passwordOnly, preview.preview_id);
-            if (state.lockingInProgress || state.entries !== entries) return;
+            const result = await workspaceResult(
+              api().restore_backup(item.filename, change ? change.id : "", passwordOnly, preview.preview_id),
+              "已恢复，仍使用当前主密码"
+            );
+            if (!result) return;
             if (!result.ok) {
               showToast(result.error, "error");
               if (panel.isConnected) openBackupHistoryModal(entryId);
@@ -3234,7 +3521,6 @@
   }
 
   function openBatchEdit() {
-    const entries = state.entries;
     const visible = getFilteredEntries();
     const categoryOptions = state.categories.map(c =>
       `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
@@ -3291,7 +3577,7 @@
     sync();
 
     function submit() {
-      if (state.mode === "edit" && !window.confirm("整理账号会放弃当前未保存的编辑，继续吗？")) return;
+      if (!confirmEditorDiscard("整理账号")) return;
       const ids = [...selected];
       const category = $("batch-category").value;
       const parse = id => $(id).value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
@@ -3299,9 +3585,9 @@
       const remove = parse("batch-remove");
       const commit = async (mode = "abort") => {
         save.disabled = true;
-        const result = await api().batch_update_entries(ids, category, add, remove, mode);
+        const result = await workspaceResult(api().batch_update_entries(ids, category, add, remove, mode), "已整理选中账号");
         save.disabled = false;
-        if (state.entries !== entries || state.lockingInProgress) return;
+        if (!result) return;
         if (result.conflict) return openConflictModal(result, commit);
         if (!result.ok) return showToast(result.error, "error");
         closeModal();
@@ -3321,7 +3607,6 @@
     const fresh = rows.filter(row => row.kind === "new");
     const conflicts = rows.filter(row => row.kind === "conflict");
     const selected = new Set(fresh.map(row => row.id));
-    const entries = state.entries;
     openModal({
       title: "确认导入 · " + preview.detected_source, wide: true,
       bodyHtml: `<div id="csv-preview">
@@ -3346,14 +3631,14 @@
       footerButtons: [
         { label: "取消", onClick: closeModal },
         { label: "导入", className: "btn-primary", onClick: () => {
-          if (state.mode === "edit" && !window.confirm("导入会放弃当前未保存的编辑，继续吗？")) return;
+          if (!confirmEditorDiscard("导入账号")) return;
           const ids = [...selected];
           const commit = async (mode = "abort") => {
             const submit = $("modal-footer").lastElementChild;
             if (submit) submit.disabled = true;
-            const result = await api().confirm_csv_import(preview.preview_id, ids, mode);
+            const result = await workspaceResult(api().confirm_csv_import(preview.preview_id, ids, mode), "已导入选中账号");
             if (submit) submit.disabled = false;
-            if (state.entries !== entries || state.lockingInProgress) return;
+            if (!result) return;
             if (result.conflict) return openConflictModal(result, commit);
             if (!result.ok) return showToast(result.error, "error");
             closeModal();
@@ -3511,7 +3796,7 @@
 
   async function openSwitchVaultModal() {
     async function switchTo(open) {
-      if (state.mode === "edit" && !window.confirm("切换密码库会放弃未保存的编辑，继续吗？")) return;
+      if (!confirmEditorDiscard("切换密码库")) return;
       const result = await open();
       if (result.cancelled) return;
       if (!result.ok) return showToast(result.error, "error");
@@ -3681,6 +3966,7 @@
         label: "🚀 一键下载并重启更新",
         className: "btn-primary",
         onClick: async () => {
+          if (!confirmEditorDiscard("重启更新")) return;
           const progWrap = $("update-progress-wrap");
           const progFill = $("update-progress-fill");
           const progText = $("update-progress-text");
@@ -3743,12 +4029,9 @@
   function bindEvents() {
     // Show/hide password buttons on static forms
     document.querySelectorAll(".toggle-pwd-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const target = $(btn.getAttribute("data-target"));
-        if (target) {
-          target.type = target.type === "password" ? "text" : "password";
-        }
-      });
+      const input = $(btn.dataset.target);
+      showPassword(input, false);
+      btn.addEventListener("click", () => showPassword(input, input.type === "password"));
     });
 
     // Auth file chooser actions
@@ -3772,26 +4055,33 @@
     // Unlock submit
     $("unlock-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      const pwd = $("unlock-password").value;
+      if ($("btn-unlock-submit").disabled) return;
+      const field = $("unlock-password");
+      const pwd = field.value;
+      showPassword(field, false);
       if (!pwd) {
         $("unlock-error").textContent = "请输入主密码";
         $("unlock-error").classList.remove("hidden");
+        field.focus();
         return;
       }
+      $("unlock-error").classList.add("hidden");
+      field.readOnly = true;
       $("btn-device-unlock").disabled = true;
       $("btn-unlock-submit").disabled = true;
       $("btn-unlock-submit").textContent = "正在验证并解密...";
       try {
         const res = await sessionResult(api().unlock_vault(pwd));
         if (!res) return;
-        if (!res.ok) {
-          $("unlock-error").textContent = res.error || "解锁失败";
-          $("unlock-error").classList.remove("hidden");
-        } else {
-          $("unlock-password").value = "";
-          applyUnlockedState(res);
-        }
+        if (!res.ok) throw new Error(res.error);
+        applyUnlockedState(res);
+      } catch (error) {
+        $("unlock-error").textContent = error.message;
+        $("unlock-error").classList.remove("hidden");
+        field.focus();
+        field.select();
       } finally {
+        field.readOnly = false;
         $("btn-device-unlock").disabled = false;
         $("btn-unlock-submit").disabled = false;
         $("btn-unlock-submit").textContent = "解锁密码库";
@@ -3813,6 +4103,7 @@
     // Create vault submit
     $("create-form").addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      if ($("btn-create-submit").disabled) return;
       const name = $("create-vault-name").value.trim() || "我的账号密码库";
       const p1 = $("create-password").value;
       const p2 = $("create-password-confirm").value;
@@ -3829,6 +4120,7 @@
         return;
       }
 
+      showPassword($("create-password"), false);
       $("btn-create-submit").disabled = true;
       $("btn-create-submit").textContent = "正在生成加密密钥并写入 .md...";
       try {
@@ -3851,7 +4143,8 @@
     $("btn-reveal-md").addEventListener("click", () => api().reveal_vault_in_explorer());
 
     $("btn-sync-external").addEventListener("click", async () => {
-      const res = await sessionResult(api().reload_from_disk());
+      if (!confirmEditorDiscard("同步外部文件")) return;
+      const res = await workspaceResult(api().reload_from_disk(), "已同步外部文件");
       if (!res) return;
       if (res.ok) {
         showToast("已从本地 .md 文件同步最新内容", "success");
@@ -3861,9 +4154,9 @@
       }
     });
 
-    $("btn-new-entry").addEventListener("click", () => openEditor(null));
+    $("btn-new-entry").addEventListener("click", () => beforeLeavingEditor(() => openEditor()));
     $("btn-empty-new").addEventListener("click", () => openEditor(null));
-    $("btn-open-pwgen").addEventListener("click", openStandalonePasswordModal);
+    $("btn-open-pwgen").addEventListener("click", openPasswordGenerator);
 
     if ($("btn-sidebar-settings")) {
       $("btn-sidebar-settings").addEventListener("click", (ev) => {
@@ -3934,54 +4227,76 @@
 
     // Left Sidebar Quick Filters
     document.querySelectorAll("#quick-nav-list .nav-item").forEach((li) => {
-      li.addEventListener("click", () => {
-        state.filterType = li.getAttribute("data-filter-type");
-        state.filterCategory = "";
-        state.filterTag = "";
-        if (state.mode === "edit") state.mode = "view";
-        state.revealedSecrets.clear();
-        stopTotpTimer();
-        const filtered = getFilteredEntries();
-        if (!filtered.some((e) => e.id === state.selectedId)) {
-          state.selectedId = filtered.length ? filtered[0].id : null;
-        }
-        renderWorkspace();
-      });
+      const type = li.getAttribute("data-filter-type");
+      li.addEventListener("click", () => beforeLeavingEditor(() => {
+        state.mode = "view";
+        selectFilter(type);
+      }));
     });
 
-    $("btn-add-category").addEventListener("click", () => openAddCategoryModal());
-    $("btn-clear-tag").addEventListener("click", () => {
-      state.filterTag = "";
-      renderWorkspace();
+    $("btn-add-category").addEventListener("click", () => {
+      if (state.editorSession) $("btn-inline-new-cat").click();
+      else openAddCategoryModal();
     });
+    $("btn-clear-tag").addEventListener("click", () => selectFilter(state.filterType, state.filterCategory));
 
     $("btn-quick-search").addEventListener("click", () => openQuickSearch());
     $("btn-browser-settings").addEventListener("click", openBrowserSettings);
     $("btn-quick-key").addEventListener("click", configureQuickKey);
     $("btn-quit-app").addEventListener("click", () => {
-      if (state.mode === "edit" && !window.confirm("退出会放弃未保存的编辑，继续吗？")) return;
       closeSettingsPopover();
-      api().quit_app();
+      beforeLeavingEditor(() => api().quit_app());
     });
     $("btn-bindings").addEventListener("click", openBindings);
     $("btn-batch").addEventListener("click", openBatchEdit);
 
     // Search Bar
-    $("search-input").addEventListener("input", (ev) => {
-      state.searchQuery = ev.target.value;
+    const search = $("search-input");
+    function refreshSearch() {
+      state.viewRevision++;
+      const previous = state.selectedId;
+      state.searchQuery = search.value;
       $("btn-clear-search").classList.toggle("hidden", !state.searchQuery);
       renderAccountList();
-    });
-
+      if (state.mode !== "view" || state.filterType === "health") return;
+      if (previous !== state.selectedId || !state.selectedId) renderRightPane();
+      $("account-list").querySelector(".active")?.scrollIntoView({ block: "nearest" });
+    }
+    search.addEventListener("input", refreshSearch);
     $("btn-clear-search").addEventListener("click", () => {
       clearSearch();
-      renderAccountList();
+      refreshSearch();
+      search.focus();
+    });
+    search.addEventListener("keydown", (ev) => {
+      if (ev.isComposing) return;
+      if (ev.key === "Escape" && search.value) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        $("btn-clear-search").click();
+        return;
+      }
+      if (state.mode !== "view" || state.filterType === "health") return;
+      const active = $("account-list").querySelector(".active");
+      if (!active) return;
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        const next = ev.key === "ArrowDown" ? active.nextElementSibling : active.previousElementSibling;
+        if (next) {
+          next.click();
+          $("account-list").querySelector(".active").scrollIntoView({ block: "nearest" });
+        }
+      } else if (ev.key === "Enter") {
+        ev.preventDefault();
+        $("detail-view").querySelector(".copy-trigger, .secret-copy-trigger, #btn-copy-totp")?.focus();
+      }
     });
 
     // Editor Form Controls
     $("btn-inline-new-cat").addEventListener("click", () => {
       openAddCategoryModal((createdCat) => {
         populateCategorySelect(createdCat);
+        markEditorChanged();
         renderPresetTagsBar();
       });
     });
@@ -3993,6 +4308,7 @@
     $("field-tags").addEventListener("input", syncPresetTagHighlights);
 
     $("field-tags").addEventListener("keydown", async (ev) => {
+      if (ev.isComposing) return;
       if (ev.key === "Enter") {
         ev.preventDefault();
         const currentCat = ($("field-category").value || "未分类").trim();
@@ -4017,37 +4333,7 @@
       }
     });
 
-    // Inline password generator in editor
-    async function fillInlineGeneratedPassword() {
-      const editor = state.editorSession;
-      const len = parseInt($("inline-pw-len").value, 10);
-      $("inline-pw-len-val").textContent = len;
-      const res = await api().generate_random_password({
-        length: len,
-        use_upper: $("inline-pw-upper").checked,
-        use_lower: $("inline-pw-lower").checked,
-        use_digits: $("inline-pw-digits").checked,
-        use_symbols: $("inline-pw-symbols").checked,
-        exclude_ambiguous: $("inline-pw-noamb").checked,
-      });
-      if (res.ok && state.editorSession === editor) {
-        $("field-password").value = res.password;
-        $("field-password").type = "text";
-      }
-    }
-
-    $("btn-inline-gen-pwd").addEventListener("click", async () => {
-      const box = $("inline-pwgen-box");
-      box.classList.toggle("hidden");
-      if (!box.classList.contains("hidden")) {
-        await fillInlineGeneratedPassword();
-      }
-    });
-
-    $("inline-pw-len").addEventListener("input", () => {
-      $("inline-pw-len-val").textContent = $("inline-pw-len").value;
-    });
-    $("btn-inline-pw-refresh").addEventListener("click", fillInlineGeneratedPassword);
+    $("btn-inline-gen-pwd").addEventListener("click", openPasswordGenerator);
 
     $("field-2fa").addEventListener("input", updateEditorTotpPreview);
     $("field-2fa").addEventListener("paste", (event) => {
@@ -4060,12 +4346,16 @@
     $("btn-recovery-codes").addEventListener("click", addRecoveryCodes);
 
     // Security QA helpers
-    $("btn-add-qa-row").addEventListener("click", () => addQaRow("", ""));
+    $("btn-add-qa-row").addEventListener("click", () => {
+      addQaRow("", "");
+      $("qa-rows-container").lastElementChild.querySelector(".qa-q-input").focus();
+    });
     $("btn-add-private").addEventListener("click", () => addPrivateRow());
     $("private-template").addEventListener("change", applyPrivateTemplate);
     $("btn-fill-apple-qa").addEventListener("click", () => {
       const container = $("qa-rows-container");
       if (container.children.length === 0) {
+        markEditorChanged();
         addQaRow("你少年时代最好的朋友叫什么名字？", "");
         addQaRow("你的第一份工作是在哪个城市？", "");
         addQaRow("你理想的工作是什么？", "");
@@ -4074,15 +4364,33 @@
       }
     });
 
-    $("btn-cancel-edit").addEventListener("click", () => {
-      state.mode = "view";
-      renderRightPane();
+    $("btn-cancel-edit").addEventListener("click", () => beforeLeavingEditor(finishEditing, false));
+
+    $("entry-editor").addEventListener("focusin", (event) => {
+      if (event.target.matches("input, textarea, select")) state.editorSession.lastField = event.target;
+    });
+    $("entry-editor").addEventListener("input", (event) => {
+      if (event.target.id !== "private-template") markEditorChanged();
+    });
+    $("entry-editor").addEventListener("submit", (event) => {
+      event.preventDefault();
+      saveEditor();
     });
 
-    $("entry-editor").addEventListener("submit", submitEditorForm);
-
-    // Modal close
-    $("btn-modal-close").addEventListener("click", closeModal);
+    // WebView2 moves focus to the host window after the final tab stop.
+    $("modal-card").addEventListener("keydown", (ev) => {
+      if (ev.key !== "Tab" || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      const card = ev.currentTarget;
+      const stops = Array.from(card.querySelectorAll("button, input, select, textarea, a[href], summary, [tabindex]"))
+        .filter(el => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length);
+      const first = stops[0];
+      const last = stops[stops.length - 1];
+      if (ev.target === card || ev.target === (ev.shiftKey ? first : last)) {
+        ev.preventDefault();
+        (ev.shiftKey ? last : first).focus();
+      }
+    });
+    $("btn-modal-close").addEventListener("click", () => closeModal());
     $("modal-overlay").addEventListener("click", (ev) => {
       if (ev.target === $("modal-overlay")) closeModal();
     });
@@ -4094,6 +4402,7 @@
       if (ev.key === "Escape") {
         if (!isAppVisible && state.globalSearchActive) {
           $("unlock-password").value = "";
+          showPassword($("unlock-password"), false);
           finishGlobalSearch(true);
           return;
         }
@@ -4124,7 +4433,7 @@
         $("search-input").select();
       } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "n") {
         ev.preventDefault();
-        openEditor(null);
+        $("btn-new-entry").click();
       } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "l") {
         ev.preventDefault();
         $("btn-lock-vault").click();
@@ -4151,6 +4460,7 @@
 
     window.addEventListener("focus", () => {
       checkIdleAutoLock();
+      tickTotp();
     });
 
     setInterval(() => {
