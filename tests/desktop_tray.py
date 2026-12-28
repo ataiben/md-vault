@@ -50,11 +50,20 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
             wait(lambda: js("!!el('btn-detail-fav')"), "unlock")
 
         def close_button():
-            # SC_CLOSE follows the title-bar X path. Bare WM_CLOSE is TaskManagerClosing.
+            # SC_CLOSE follows the title-bar X and Alt+F4 path.
             assert user.PostMessageW(hwnd, 0x0112, 0xF060, 0)
+
+        def ask():
+            close_button()
+            wait(lambda: js("el('close-dialog').open"), "close prompt")
+            assert user.IsWindowVisible(hwnd)
+
+        def hidden():
             wait(lambda: not user.IsWindowVisible(hwnd), "hide")
             assert not window.events.closed.is_set()
-            assert shortcut.thread.is_alive() and shortcut.tray.Visible
+            assert controls.tray.Visible
+            if api._global_search:
+                assert api._global_search.thread.is_alive()
 
         def invoke_shortcut():
             # Send WM_HOTKEY to our registered thread without typing in the user's apps.
@@ -62,20 +71,52 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
             wait(lambda: user.IsWindowVisible(hwnd), "hotkey restore")
 
         def menu(index):
-            window.native.Invoke(Action(lambda: shortcut.menu.Items[index].PerformClick()))
+            window.native.Invoke(Action(lambda: controls.menu.Items[index].PerformClick()))
 
         try:
             assert window.events.loaded.wait(15)
             hwnd = window.native.Handle.ToInt64()
             js("window.el=id=>document.getElementById(id); void 0")
             wait(lambda: js("el('quick-key').textContent.length > 0"), "startup")
+            controls = api._window_controls
+            assert controls and api._global_search is None
             window.show()
+            ask()
+            js("el('close-remember').click(); el('close-cancel').click()")
+            assert api._storage.close_action == "ask"
             unlock()
+            assert js("!el('btn-quit-app').classList.contains('hidden')")
+            js("el('btn-quick-search').click(); el('quick-query').value='Sample'")
+            ask()
+            assert js("!el('close-remember').checked")
+            assert not api._open_site_search("https://site.test")
+            js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))")
+            assert js("!el('close-dialog').open && el('quick-query').value==='Sample'")
+            js("el('btn-modal-close').click()")
+            ask()
+            js("el('close-background').click()")
+            hidden()
+            assert api._storage.close_action == "ask" and api._global_search is None
+            menu(0)
+            wait(lambda: user.IsWindowVisible(hwnd), "tray restore without shortcut")
+
+            # A registration conflict must not disable the independent close handler.
+            assert user.RegisterHotKey(None, 97, 0x4003, ord("K"))
+            try:
+                assert not api.set_quick_search_shortcut("K", True)["ok"]
+                ask()
+                js("el('close-remember').click(); el('close-background').click()")
+                hidden()
+                assert api._storage.close_action == "background"
+                menu(0)
+            finally:
+                assert user.UnregisterHotKey(None, 97)
+            wait(lambda: user.IsWindowVisible(hwnd), "restore after hotkey conflict")
             js("el('btn-quick-key').click(); el('global-search-enabled').click(); el('modal-footer').lastChild.click()")
-            wait(lambda: js("!el('btn-quit-app').classList.contains('hidden')"), "enable global shortcut")
+            wait(lambda: js("!el('global-search-enabled')"), "enable global shortcut")
             shortcut = api._global_search
-            assert shortcut.tray.Visible
-            assert api._storage.global_search_enabled
+            assert shortcut.thread.is_alive() and controls.tray.Visible
+            assert api._storage.global_search_enabled and api._storage.close_action == "background"
             reveal = "document.querySelector('.reveal-trigger[data-field-key=password]')"
             js(reveal + ".click()")
             wait(lambda: js(reveal + ".getAttribute('aria-pressed')==='true'"), "reveal")
@@ -86,6 +127,7 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
             window.restore()
             assert js("el('quick-query').value==='Sample' && el('quick-results').firstChild.matches('.active')")
             close_button()
+            hidden()
             wait(lambda: js("!el('quick-query')"), "dismiss site search on tray close")
             assert api.get_status()["is_unlocked"]
             invoke_shortcut()
@@ -95,8 +137,22 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
             menu(0)
             wait(lambda: user.IsWindowVisible(hwnd), "tray menu restore")
             assert not js("!!el('quick-query')")
+            js("el('btn-close-settings').click(); document.querySelector('[name=close-action][value=ask]').click()")
+            js("el('modal-footer').lastChild.click()")
+            wait(lambda: js("!document.querySelector('[name=close-action]')"), "reset to ask")
+            assert api._storage.close_action == "ask" and api._storage.global_search_enabled
+            js("el('btn-new-entry').click(); el('field-title').value='Draft'")
+            js("el('field-title').dispatchEvent(new Event('input',{bubbles:true}))")
+            ask()
+            js("el('close-remember').click(); el('close-quit').click()")
+            assert js("!!el('unsaved-editor')")
+            js("el('modal-footer').firstChild.click()")
+            assert js("el('field-title').value==='Draft'") and api._storage.close_action == "ask"
+            js("el('btn-cancel-edit').click(); el('modal-footer').querySelector('.btn-danger-ghost').click()")
             api.set_auto_lock_prefs(15, True)
-            close_button()
+            ask()
+            js("el('close-remember').click(); el('close-background').click()")
+            hidden()
             wait(lambda: js("!el('auth-screen').classList.contains('hidden')"), "lock on hide")
             assert not api.get_status()["is_unlocked"]
             invoke_shortcut()
@@ -108,13 +164,18 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
             menu(1)
             wait(lambda: not api.get_status()["is_unlocked"], "tray menu lock")
             assert api.set_quick_search_shortcut("K", False)["ok"]
-            assert not shortcut.thread.is_alive() and shortcut.tray is None
+            assert not shortcut.thread.is_alive() and controls.tray.Visible
+            close_button()
+            hidden()
+            menu(0)
+            wait(lambda: user.IsWindowVisible(hwnd), "restore after disabling shortcut")
             assert api.set_quick_search_shortcut("K", True)["ok"]
             shortcut = api._global_search
             close_button()
+            hidden()
             menu(3)
             assert window.events.closed.wait(8)
-            assert not shortcut.thread.is_alive() and shortcut.tray is None
+            assert not shortcut.thread.is_alive() and controls.tray is None
             outcome.set_result(True)
         except BaseException as exc:
             outcome.set_exception(exc)

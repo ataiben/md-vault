@@ -103,6 +103,17 @@ class VaultStorage:
         if self.quick_search_shortcut != shortcut or self.global_search_enabled != global_enabled:
             raise OSError("无法保存快捷键，请检查 .vault_prefs.json 写入权限")
 
+    @property
+    def close_action(self) -> str:
+        return self._read_prefs().get("close_action", "ask")
+
+    def set_close_action(self, action: str) -> None:
+        if action not in ("ask", "background", "quit"):
+            raise ValueError("请选择每次询问、后台运行或退出程序")
+        self._write_prefs({"close_action": action})
+        if self.close_action != action:
+            raise OSError("无法保存关闭行为，请检查 .vault_prefs.json 写入权限")
+
     def set_auto_check_updates(self, enabled: bool) -> None:
         self._write_prefs({"auto_check_updates": bool(enabled)})
 

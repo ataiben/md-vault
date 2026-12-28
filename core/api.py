@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import yaml
 
-from core import global_search, quick_unlock
+from core import desktop, global_search, quick_unlock
 from core.browser_bridge import local_root
 from core.browser_settings import BrowserLink
 from core.crypto import (
@@ -155,6 +155,7 @@ class VaultApi:
         self._doc: Optional[VaultDocument] = None
         self._base_doc: Optional[VaultDocument] = None
         self._window: Any = None
+        self._window_controls = None
         self._global_search = None
         self._browser_link: Optional[BrowserLink] = None
         self._backup_preview: Optional[BackupPreview] = None
@@ -168,6 +169,35 @@ class VaultApi:
     def _bind_window(self, window: Any) -> None:
         self._window = window
         window.events.minimized += lambda: self._on_background(minimized=True)
+
+    def initialize_window(self) -> Dict[str, Any]:
+        """Install the title-bar handler once the WebView can display the close prompt."""
+        with self._lock:
+            status = self.get_status()
+            if self._window_controls is None:
+                try:
+                    self._window_controls = desktop.install(self._window, self._on_background, self.quit_app)
+                except Exception as exc:
+                    status["close_error"] = f"无法设置关闭行为，关闭窗口将退出程序。{exc}"
+            status["close_supported"] = self._window_controls is not None
+            return status
+
+    def set_close_action(self, action: str) -> Dict[str, Any]:
+        with self._lock:
+            try:
+                self._storage.set_close_action(action)
+            except (ValueError, OSError) as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True}
+
+    def run_in_background(self) -> Dict[str, Any]:
+        if self._window_controls is None:
+            return {"ok": False, "error": "当前窗口不支持后台运行"}
+        try:
+            self._window_controls.background()
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True}
 
     def _on_background(self, force_lock: bool = False, *, minimized: bool = False) -> None:
         """Run off the GUI thread so WebView can process the resulting JS notification."""
@@ -185,10 +215,14 @@ class VaultApi:
     def quit_app(self) -> None:
         """Detach the close-to-tray handler before an explicit quit or updater restart."""
         with self._lock:
+            if self._window_controls:
+                self._window_controls.close()
+                self._window_controls = None
             if self._global_search:
                 self._global_search.close()
                 self._global_search = None
         self._window.destroy()
+
     def _start_browser_link(self, resources: Path) -> None:
         self._browser_link = BrowserLink(local_root(), Path(sys.executable), resources, self._open_site_search)
 
@@ -455,6 +489,7 @@ class VaultApi:
                 "exists": exists,
                 "quick_unlock": quick_unlock.status(doc.header.salt if doc else ""),
                 "quick_search_shortcut": self._storage.quick_search_shortcut,
+                "close_action": self._storage.close_action,
                 "global_search_enabled": self._storage.global_search_enabled,
                 "global_search_supported": sys.platform in ("win32", "darwin"),
                 "is_unlocked": bool(self._crypto and self._crypto.is_unlocked),
@@ -488,9 +523,9 @@ class VaultApi:
                 if self._window is None:
                     return {"ok": False, "error": "桌面窗口尚未就绪"}
                 try:
-                    new_registration = global_search.register(self._window, self._on_background, self.quit_app)
+                    new_registration = global_search.register(self._window, self._on_background)
                 except OSError as exc:
-                    return {"ok": False, "error": f"无法开启系统快捷键和后台运行。{exc}"}
+                    return {"ok": False, "error": f"无法开启全局快捷键。{exc}"}
             try:
                 if enabled != saved or shortcut != self._storage.quick_search_shortcut:
                     self._storage.set_quick_search_shortcut(shortcut, enabled)

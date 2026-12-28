@@ -16,6 +16,30 @@ def test_quick_search_shortcut(tmp_path: Path):
     assert VaultApi(tmp_path).get_status()["quick_search_shortcut"] == "Shift+P"
 
 
+def test_window_close_preference_is_independent_of_shortcuts(tmp_path: Path):
+    api = VaultApi(tmp_path)
+    assert api.get_status()["close_action"] == "ask"
+    assert not api.run_in_background()["ok"]  # no native window
+    assert api.set_close_action("background")["ok"]
+    assert not api.get_status()["global_search_enabled"]
+    api._storage.set_quick_search_shortcut("Shift+P", True)
+    api._storage.stop_watching()
+
+    reopened = VaultApi(tmp_path)
+    try:
+        assert reopened.get_status()["close_action"] == "background"
+        assert reopened.set_close_action("quit")["ok"]
+        assert reopened.get_status()["global_search_enabled"]
+        assert reopened.get_status()["quick_search_shortcut"] == "Shift+P"
+        for invalid in ("hide", "exit", "", None, True, []):
+            assert not reopened.set_close_action(invalid)["ok"]
+        assert reopened.get_status()["close_action"] == "quit"
+        assert reopened.set_close_action("ask")["ok"]
+        assert reopened.get_status()["close_action"] == "ask"
+    finally:
+        reopened._storage.stop_watching()
+
+
 def test_full_api_lifecycle_and_master_password_rotation(tmp_path: Path):
     api = VaultApi(tmp_path)
     status = api.get_status()

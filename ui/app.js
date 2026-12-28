@@ -17,6 +17,8 @@
     globalSearchEnabled: false,
     globalSearchSupported: false,
     globalSearchActive: false,
+    closeAction: "ask",
+    closing: false,
     filterType: "all", // "all" | "favorite" | "health" | "category" | "expiry"
     today: localDay(),
     filterCategory: "",
@@ -450,6 +452,7 @@
     if (state.lockingInProgress) return;
     state.lockingInProgress = true;
     try {
+      $("close-dialog").close();
       closeModal();
       closeSettingsPopover();
       clearVaultView();
@@ -646,23 +649,21 @@
 
   async function refreshBootStatus() {
     try {
-      const status = await api().get_status();
+      const status = await api().initialize_window();
+      $("btn-close-settings").classList.toggle("hidden", !status.close_supported);
+      const knownAction = typeof status.close_action === "string" && Object.hasOwn(closeLabels, status.close_action);
+      setCloseLabel(knownAction ? status.close_action : "ask");
       setQuickKey(status.quick_search_shortcut);
       state.globalSearchSupported = status.global_search_supported;
       state.globalSearchEnabled = status.global_search_enabled && state.globalSearchSupported;
-      if (state.globalSearchEnabled) {
-        const registration = await api().set_quick_search_shortcut(quickKey, true);
-        if (!registration.ok) {
-          state.globalSearchEnabled = false;
-          showToast(registration.error, "error");
-        }
-      }
-      $("btn-quit-app").classList.toggle("hidden", !state.globalSearchEnabled);
-      if (status.app_version) state.appVersion = status.app_version;
-      if (typeof status.auto_check_updates === "boolean") {
-        state.autoCheckUpdates = status.auto_check_updates;
-      }
+      const registration = state.globalSearchEnabled && await api().set_quick_search_shortcut(quickKey, true);
       renderAuthStatus(status);
+      if (registration && !registration.ok) {
+        state.globalSearchEnabled = false;
+        showToast(registration.error, "error");
+      }
+      if (status.close_error) showToast(status.close_error, "error");
+      if (!knownAction) showToast("关闭行为设置无效，本次将询问如何关闭窗口", "error");
       if (status.exists && status.quick_unlock?.automatic) await unlockWithDevice();
       renderUpdateIndicators();
       if (state.autoCheckUpdates && !state.startupUpdateChecked) {
@@ -822,6 +823,104 @@
     return match ? (ev.shiftKey ? "Shift+" : "") + (match[1] || match[2]) : null;
   }
 
+  const closeLabels = { ask: "每次询问", background: "后台运行", quit: "退出程序" };
+
+  function setCloseLabel(action) {
+    state.closeAction = action;
+    $("settings-close-action").textContent = closeLabels[action];
+  }
+
+  async function saveCloseAction(action) {
+    const result = await api().set_close_action(action);
+    if (!result.ok) throw new Error(result.error);
+    setCloseLabel(action);
+  }
+
+  function backgroundHint() {
+    return isMac ? "窗口将最小化到程序坞，点击图标可恢复。" : "窗口将收起到系统托盘，单击托盘图标可恢复。";
+  }
+
+  function configureCloseAction() {
+    closeSettingsPopover();
+    const descriptions = {
+      ask: "点击关闭按钮时，选择后台运行或退出程序。",
+      background: backgroundHint(),
+      quit: "完全退出 MD-Vault，停止全局快捷键和浏览器查找。",
+    };
+    openModal({
+      title: "关闭行为",
+      bodyHtml: `
+        <div class="close-options" role="radiogroup" aria-label="关闭主窗口时">
+          ${Object.entries(closeLabels).map(([action, label]) => `
+            <label>
+              <input type="radio" name="close-action" value="${action}" ${action === state.closeAction ? "checked" : ""}>
+              <span><strong>${label}</strong><small>${descriptions[action]}</small></span>
+            </label>`).join("")}
+        </div>
+        <p class="quick-hint">全局快捷键需要 MD-Vault 保持运行。后台运行时仍遵循「自动锁定」设置。</p>`,
+      footerButtons: [
+        { label: "取消", onClick: closeModal },
+        { label: "保存", className: "btn-primary", onClick: async () => {
+          const choice = document.querySelector('input[name="close-action"]:checked');
+          try {
+            await saveCloseAction(choice.value);
+            if (choice.isConnected) closeModal();
+            showToast("已设置为「" + closeLabels[choice.value] + "」", "success");
+          } catch (error) {
+            showToast(error.message, "error");
+          }
+        } },
+      ],
+    });
+    document.querySelector('input[name="close-action"]:checked').focus();
+  }
+
+  function chooseWindowAction(action, remember) {
+    $("close-dialog").close();
+    const proceed = async () => {
+      if (state.closing) return;
+      state.closing = true;
+      try {
+        if (remember) await saveCloseAction(action);
+        if (action === "quit") {
+          await api().quit_app();
+        } else {
+          const result = await api().run_in_background();
+          if (!result.ok) throw new Error(result.error);
+        }
+      } catch (error) {
+        showClosePrompt(error.message);
+      } finally {
+        state.closing = false;
+      }
+    };
+    if (action === "quit" || state.lockOnMinimize) {
+      beforeLeavingEditor(proceed);
+    } else {
+      proceed();
+    }
+  }
+
+  window.onWindowCloseRequested = function () {
+    const dialog = $("close-dialog");
+    if (dialog.open || state.closing) return;
+    if (state.closeAction !== "ask") return chooseWindowAction(state.closeAction, false);
+    showClosePrompt();
+  };
+
+  function showClosePrompt(error = "") {
+    $("close-error").textContent = error;
+    $("close-remember").checked = false;
+    $("close-hint").textContent = backgroundHint() + "\n全局快捷键和浏览器查找需要 MD-Vault 保持运行。";
+    const security = $("close-security");
+    security.classList.toggle("unlocked", isWorkspaceUnlocked() && !state.lockOnMinimize && !state.autoLockMinutes);
+    security.textContent = !isWorkspaceUnlocked() ? "" : state.lockOnMinimize
+      ? "退到后台后，密码库会立即锁定。"
+      : state.autoLockMinutes ? `闲置 ${state.autoLockMinutes} 分钟后，密码库会自动锁定。`
+      : "自动锁定已关闭，退到后台后密码库仍会保持解锁。";
+    $("close-dialog").showModal();
+  }
+
   function configureQuickKey() {
     closeSettingsPopover();
     let pending = quickKey;
@@ -834,7 +933,7 @@
         <label class="checkbox-row ${state.globalSearchSupported ? "" : "hidden"}">
           <input id="global-search-enabled" type="checkbox" ${state.globalSearchEnabled ? "checked" : ""}>
           <span>启用全局快捷键（固定为 ${isMac ? "⌘ + ⌥ + K" : "Ctrl + Alt + K"}）<br>
-          ${isMac ? "点关闭按钮后最小化到程序坞，按 ⌘ + Q 退出。" : "点 × 收到系统托盘，右键托盘图标可打开、锁定或退出。"}<br>隐藏后仍按「自动锁定」设置保护密码库。</span>
+          全局快捷键需要 MD-Vault 保持运行。关闭窗口时请选择「后台运行」。</span>
         </label>`,
       footerButtons: [
         { label: "恢复默认", onClick: () => record("K") },
@@ -846,7 +945,6 @@
           const result = await api().set_quick_search_shortcut(key, enabled);
           if (result.ok) {
             state.globalSearchEnabled = enabled;
-            $("btn-quit-app").classList.toggle("hidden", !enabled);
             setQuickKey(key);
             if (input.isConnected) closeModal();
           } else {
@@ -1030,6 +1128,7 @@
   }
 
   window.onWindowHidden = function (minimized) {
+    $("close-dialog").close();
     closeSettingsPopover();
     const dismissSearch = $("quick-query") && (!minimized || state.globalSearchActive);
     if (dismissSearch || $("site-empty") || $("modal-pw-output")) closeModal(false);
@@ -1041,7 +1140,7 @@
 
   window.onGlobalSearch = function () {
     checkIdleAutoLock();
-    if (state.lockingInProgress || (!$("modal-overlay").classList.contains("hidden") && !$("quick-query"))) {
+    if (state.lockingInProgress || $("close-dialog").open || (!$("modal-overlay").classList.contains("hidden") && !$("quick-query"))) {
       finishGlobalSearch(false);
       return;
     }
@@ -1075,7 +1174,7 @@
 
   window.onBrowserSearch = function (origin) {
     checkIdleAutoLock();
-    if (!isWorkspaceUnlocked() || state.lockingInProgress) return false;
+    if (!isWorkspaceUnlocked() || state.lockingInProgress || $("close-dialog").open) return false;
     if (!$("modal-overlay").classList.contains("hidden")) {
       const current = document.querySelector("#site-origin bdi");
       if (!current) return false;
@@ -4243,9 +4342,14 @@
     $("btn-quick-search").addEventListener("click", () => openQuickSearch());
     $("btn-browser-settings").addEventListener("click", openBrowserSettings);
     $("btn-quick-key").addEventListener("click", configureQuickKey);
+    $("btn-close-settings").addEventListener("click", configureCloseAction);
+    $("close-dismiss").addEventListener("click", () => $("close-dialog").close());
+    $("close-cancel").addEventListener("click", () => $("close-dialog").close());
+    $("close-background").addEventListener("click", () => chooseWindowAction("background", $("close-remember").checked));
+    $("close-quit").addEventListener("click", () => chooseWindowAction("quit", $("close-remember").checked));
     $("btn-quit-app").addEventListener("click", () => {
       closeSettingsPopover();
-      beforeLeavingEditor(() => api().quit_app());
+      chooseWindowAction("quit", false);
     });
     $("btn-bindings").addEventListener("click", openBindings);
     $("btn-batch").addEventListener("click", openBatchEdit);
@@ -4378,7 +4482,7 @@
     });
 
     // WebView2 moves focus to the host window after the final tab stop.
-    $("modal-card").addEventListener("keydown", (ev) => {
+    function cycleDialogFocus(ev) {
       if (ev.key !== "Tab" || ev.ctrlKey || ev.metaKey || ev.altKey) return;
       const card = ev.currentTarget;
       const stops = Array.from(card.querySelectorAll("button, input, select, textarea, a[href], summary, [tabindex]"))
@@ -4389,7 +4493,9 @@
         ev.preventDefault();
         (ev.shiftKey ? last : first).focus();
       }
-    });
+    }
+    $("modal-card").addEventListener("keydown", cycleDialogFocus);
+    $("close-dialog").addEventListener("keydown", cycleDialogFocus);
     $("btn-modal-close").addEventListener("click", () => closeModal());
     $("modal-overlay").addEventListener("click", (ev) => {
       if (ev.target === $("modal-overlay")) closeModal();
@@ -4399,6 +4505,16 @@
     document.addEventListener("keydown", (ev) => {
       if (ev.isComposing) return;
       const isAppVisible = !$("app-workspace").classList.contains("hidden");
+      if ($("close-dialog").open) {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          $("close-dialog").close();
+        } else if (ev.ctrlKey || ev.metaKey) {
+          ev.preventDefault();
+          if (isAppVisible && ev.key.toLowerCase() === "l") $("btn-lock-vault").click();
+        }
+        return;
+      }
       if (ev.key === "Escape") {
         if (!isAppVisible && state.globalSearchActive) {
           $("unlock-password").value = "";

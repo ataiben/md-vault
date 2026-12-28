@@ -477,7 +477,7 @@ def test_desktop_workflow(tmp_path: Path):
         except BaseException as exc:
             outcome.set_exception(exc)
         finally:
-            window.destroy()
+            api.quit_app()
 
     webview.start(exercise, private_mode=True)
     if api._clipboard_timer:
