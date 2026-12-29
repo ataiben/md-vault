@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -522,42 +523,70 @@ def dumps_vault(doc: VaultDocument) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+BACKUP_MARKER = "# md-vault-backup-sha256: "
+
+
+def unpack_markdown(markdown_text: str) -> tuple[str, bool]:
+    """Also check a portable backup opened directly through the normal file picker."""
+    text = markdown_text.removeprefix("\ufeff").replace("\r\n", "\n")
+    if not text.startswith("---\n" + BACKUP_MARKER):
+        return text, False
+    marker, _, body = text[4:].partition("\n")
+    text = "---\n" + body
+    if marker != BACKUP_MARKER + hashlib.sha256(text.encode("utf-8")).hexdigest():
+        raise ValueError("备份校验失败，文件不完整或已被编辑，请重新复制原备份")
+    return text, True
+
+
 def loads_vault(markdown_text: str) -> VaultDocument:
     """Parse a single Markdown vault file back into a structured VaultDocument."""
-    text = markdown_text.replace("\r\n", "\n")
+    text, _ = unpack_markdown(markdown_text)
     header = VaultHeader()
     body = text
 
     # 1. Extract YAML frontmatter if present
     if text.startswith("---\n"):
         end_fm = text.find("\n---\n", 4)
-        if end_fm != -1:
-            raw_yaml = text[4:end_fm]
+        if end_fm < 0:
+            raise ValueError("密码库头部不完整，请检查文件是否已完整同步")
+        raw_yaml = text[4:end_fm]
+        try:
             loaded = yaml.safe_load(raw_yaml) or {}
-            if isinstance(loaded, dict):
-                raw_saved = loaded.get("saved_tags", None)
-                parsed_saved_tags: Optional[Dict[str, List[str]]] = None
-                if isinstance(raw_saved, dict):
-                    parsed_saved_tags = {}
-                    for k, v in raw_saved.items():
-                        cat_key = str(k).strip()
-                        if cat_key and isinstance(v, list):
-                            parsed_saved_tags[cat_key] = [
-                                str(item).strip() for item in v if str(item).strip()
-                            ]
-                header = VaultHeader(
-                    vault_version=int(loaded.get("vault_version", 1)),
-                    vault_name=str(loaded.get("vault_name", "我的账号密码库")),
-                    kdf=str(loaded.get("kdf", "pbkdf2-sha256")),
-                    kdf_iterations=int(loaded.get("kdf_iterations", 600000)),
-                    salt=str(loaded.get("salt", "")),
-                    verifier=str(loaded.get("verifier", "")),
-                    saved_tags=parsed_saved_tags,
-                    updated_at=str(loaded.get("updated_at", now_timestamp())),
-                )
-            if header.vault_version > 4:
-                raise ValueError("此密码库使用更新的格式，请先升级 MD-Vault")
-            body = text[end_fm + 5 :]
+        except yaml.YAMLError as exc:
+            # YAML exceptions can include a source line containing private data.
+            raise ValueError("密码库头部的 YAML 格式错误，请核对文件或从备份恢复") from exc
+        if not isinstance(loaded, dict):
+            raise ValueError("密码库头部应为 YAML 键值表")
+        try:
+            version = int(loaded.get("vault_version", 1))
+            iterations = int(loaded.get("kdf_iterations", 600000))
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError("密码库格式版本或迭代次数无效") from exc
+        if version > 4:
+            raise ValueError("此密码库使用更新的格式，请先升级 MD-Vault")
+        if not 1 <= iterations <= 2_147_483_647:
+            raise ValueError("密码库头部的迭代次数无效")
+        raw_saved = loaded.get("saved_tags", None)
+        parsed_saved_tags: Optional[Dict[str, List[str]]] = None
+        if isinstance(raw_saved, dict):
+            parsed_saved_tags = {}
+            for k, v in raw_saved.items():
+                cat_key = str(k).strip()
+                if cat_key and isinstance(v, list):
+                    parsed_saved_tags[cat_key] = [
+                        str(item).strip() for item in v if str(item).strip()
+                    ]
+        header = VaultHeader(
+            vault_version=version,
+            vault_name=str(loaded.get("vault_name", "我的账号密码库")),
+            kdf=str(loaded.get("kdf", "pbkdf2-sha256")),
+            kdf_iterations=iterations,
+            salt=str(loaded.get("salt", "")),
+            verifier=str(loaded.get("verifier", "")),
+            saved_tags=parsed_saved_tags,
+            updated_at=str(loaded.get("updated_at", now_timestamp())),
+        )
+        body = text[end_fm + 5 :]
 
     categories: List[str] = []
     entries: List[AccountEntry] = []

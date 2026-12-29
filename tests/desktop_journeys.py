@@ -133,6 +133,44 @@ def _organize(js, wait, api):
     assert len(api.get_vault_data()["entries"]) == 1
 
 
+def _transfer(js, wait, api, master, unlock, tmp_path):
+    source = api._storage.vault_path
+    backup = tmp_path / "independent.md"
+    restored = tmp_path / "recovered.md"
+    files = iter([str(backup), [str(backup)], str(restored)])
+    api._window.create_file_dialog = lambda *args, **kwargs: next(files)
+    before = source.read_bytes()
+    js("el('btn-transfer').click()")
+    wait("!!el('backup-overview')")
+    js("el('modal-footer').lastChild.click()")
+    wait("el('backup-overview')?.textContent.includes('independent.md')")
+    assert source.read_bytes() == before and backup.is_file()
+    js("el('backup-snapshots').click()")
+    wait("!!document.querySelector('.backup-item')")
+    assert js("el('modal-title').textContent.includes('历史快照')")
+    js("el('btn-modal-close').click()")
+
+    moved = tmp_path / "old-library.md"
+    source.rename(moved)
+    js("el('btn-lock-vault').click()")
+    wait("!el('auth-screen').classList.contains('hidden') && !el('vault-recovery').classList.contains('hidden')")
+    assert js("el('create-form').classList.contains('hidden')")
+    js("el('btn-auth-recover').click()")
+    wait("!!el('backup-check')")
+    js("el('backup-key').value=" + json.dumps(secrets.token_urlsafe()) + ";el('backup-check').requestSubmit()")
+    wait("!!el('backup-error').textContent")
+    assert js("!el('backup-key').value && document.activeElement===el('backup-key')")
+    js("el('backup-key').value=" + json.dumps(master) + ";el('backup-check').requestSubmit()")
+    wait("el('backup-preview')?.textContent.includes('整份文件的校验值相符')")
+    assert not restored.exists() and not api.get_status()["is_unlocked"]
+    js("el('modal-footer').lastChild.click()")
+    wait("el('auth-vault-path').textContent.includes('recovered.md') && !el('unlock-form').classList.contains('hidden')")
+    assert moved.read_bytes() == before and restored.is_file()
+    unlock()
+    assert api.get_vault_data()["entries"][0]["origins"] == ["https://login.example.org"]
+    assert js("el('account-list').textContent.includes('Sample')")
+
+
 def test_user_journeys(tmp_path):
     api = VaultApi(tmp_path)
     api._storage.set_auto_check_updates(False)
@@ -174,6 +212,7 @@ def test_user_journeys(tmp_path):
             _login(js, wait, api, clipboard, login)
             _password_change(js, wait, api, clipboard, login, unlock)
             _organize(js, wait, api)
+            _transfer(js, wait, api, master, unlock, tmp_path)
             result.set_result(True)
         except BaseException as exc:
             result.set_exception(exc)

@@ -28,7 +28,7 @@
       <!-- Current .md File Path Bar -->
       <div class="vault-file-box">
         <div class="vault-file-label">
-          <span>当前挂载文件 (.md)</span>
+          <span>密码库文件 (.md)</span>
           <div class="vault-file-actions">
             <button type="button" class="link-btn" id="btn-auth-open-existing">打开已有库</button>
             <span class="dot-sep">·</span>
@@ -37,6 +37,15 @@
         </div>
         <div class="vault-file-path" id="auth-vault-path" title="点击在系统文件管理器（资源管理器 / Finder）中定位">加载中...</div>
       </div>
+
+      <section id="vault-recovery" class="hidden">
+        <h3>暂时无法打开密码库</h3>
+        <p id="vault-issue" role="alert"></p>
+        <div class="browser-row">
+          <button type="button" class="btn btn-primary" id="btn-auth-retry">重新检查</button>
+          <button type="button" class="btn btn-ghost" id="btn-auth-snapshots">选择本机快照</button>
+        </div>
+      </section>
 
       <!-- Unlock Existing Vault Form -->
       <form id="unlock-form" class="auth-form hidden">
@@ -67,7 +76,7 @@
       <form id="create-form" class="auth-form hidden">
         <div class="vault-badge-row">
           <span class="status-dot new"></span>
-          <span>首次使用 · 初始化加密 Markdown 密码库</span>
+          <span>创建新密码库</span>
         </div>
         <div class="form-group">
           <label for="create-vault-name">密码库标题</label>
@@ -95,6 +104,10 @@
         <div id="create-error" class="form-error hidden" role="alert"></div>
         <button type="submit" class="btn btn-primary btn-block" id="btn-create-submit">创建并进入密码库</button>
       </form>
+      <div class="auth-footer-hint transfer-link">
+        <span id="auth-migration-hint">换机或找回数据？</span>
+        <button type="button" class="link-btn" id="btn-auth-recover">检查或恢复备份</button>
+      </div>
     </div>
   </section>
 
@@ -196,6 +209,7 @@
         <!-- Pinned Bottom-Left Settings Trigger & Popover Menu -->
         <div class="sidebar-footer" id="sidebar-settings-wrap">
           <div id="settings-popover" class="settings-popover hidden">
+            <div class="settings-heading">密码库与数据</div>
             <button type="button" class="settings-menu-item" id="btn-switch-vault">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
               <span class="settings-item-label">切换密码库</span>
@@ -206,11 +220,17 @@
               <span class="settings-item-label">导入 / 导出</span>
               <span class="settings-item-meta">CSV/MD</span>
             </button>
+            <button type="button" class="settings-menu-item" id="btn-transfer">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13V5h16v8M2 13h20v7H2zM16 16.5h2M8 9l3 2 5-4"/></svg>
+              <span class="settings-item-label">备份与换机</span>
+              <span class="settings-item-meta">校验 / 恢复</span>
+            </button>
             <button type="button" class="settings-menu-item" id="btn-backup-history">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
               <span class="settings-item-label">历史快照恢复</span>
-              <span class="settings-item-meta">备份</span>
+              <span class="settings-item-meta">本机</span>
             </button>
+            <div class="settings-heading">日常操作</div>
             <button type="button" class="settings-menu-item" id="btn-quick-key">
               <span aria-hidden="true">⌨</span>
               <span class="settings-item-label">查找快捷键</span>
@@ -226,6 +246,7 @@
               <span class="settings-item-label">浏览器助手</span>
               <span class="settings-item-meta">本站查找</span>
             </button>
+            <div class="settings-heading">安全</div>
             <button type="button" class="settings-menu-item hidden" id="btn-device-settings">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3m0 8v3a2 2 0 0 1-2 2h-3m-8 0H5a2 2 0 0 1-2-2v-3M8 9v1m8-1v1m-8 5q4 4 8 0"/></svg>
               <span class="settings-item-label">快捷解锁</span>
@@ -239,12 +260,12 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg>
               <span class="settings-item-label">修改主密码</span>
             </button>
+            <div class="settings-heading">应用</div>
             <button type="button" class="settings-menu-item" id="btn-toggle-theme">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
               <span class="settings-item-label">外观主题</span>
               <span class="settings-item-meta" id="settings-theme-label">深色</span>
             </button>
-            <div class="settings-menu-divider"></div>
             <button type="button" class="settings-menu-item" id="btn-check-update">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
               <span class="settings-item-label">检查更新</span>
@@ -513,6 +534,7 @@
   </dialog>
 
   <script src="organization.js"></script>
+  <script src="transfer.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

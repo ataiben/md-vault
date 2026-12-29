@@ -43,8 +43,13 @@ class VaultStorage:
         self._watch_thread: Optional[threading.Thread] = None
         self._on_external_change: Optional[Callable[[], None]] = None
 
-        if self._vault_path.exists():
-            self._last_written_hash = self._compute_file_hash(self._vault_path)
+        self._choosing_new = False
+        self.open_error = ""
+        if self._vault_path.is_file():
+            try:
+                self._last_written_hash = self._compute_file_hash(self._vault_path)
+            except OSError as exc:
+                self.open_error = f"无法读取上次打开的密码库，请检查文件是否已下载并有读取权限。{exc}"
 
     def _read_prefs(self) -> dict:
         self.prefs_error = ""
@@ -185,11 +190,58 @@ class VaultStorage:
             raise OSError("无法保存密码库路径，请检查偏好文件的写入权限")
         self.stop_watching()
         self._vault_path = target
+        self._choosing_new = not target.is_file() or target.stat().st_size == 0
         self.accept_revision(revision)
         self.start_watching(self._on_external_change)
 
     def exists(self) -> bool:
-        return self._vault_path.exists() and self._vault_path.stat().st_size > 0
+        return self._vault_path.is_file() and self._vault_path.stat().st_size > 0
+
+    def missing_reason(self) -> str:
+        """Distinguish a known library that disappeared from a new portable installation."""
+        if self._choosing_new or self.exists():
+            return ""
+        if self._vault_path.exists():
+            return "当前路径不是有效的非空密码库文件。请检查文件大小或选择其他位置。"
+        prefs = self._read_prefs()
+        if self.prefs_error:
+            return self.prefs_error
+        if (self._last_written_hash or prefs.get("vault_path") or prefs.get("default_vault_used")
+                or self.list_backups()):
+            return "上次使用的密码库不在原位置。请检查同步盘、外接设备或文件是否已移动。"
+        return ""
+
+    def mark_vault_opened(self) -> None:
+        self._choosing_new = False
+        if self._vault_path == self._default_vault_path and not self._read_prefs().get("default_vault_used"):
+            self._write_prefs({"default_vault_used": True})
+
+    def remember_backup(self, target: Path) -> None:
+        records = self._read_prefs().get("independent_backups", {})
+        if not isinstance(records, dict):
+            raise OSError("独立备份记录格式无效")
+        key = str(self._vault_path)
+        records[key] = {"path": str(target), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+        recent = [key, *self.recent_vaults]
+        self._write_prefs({"independent_backups": {p: records[p] for p in recent if p in records}})
+
+    def backup_status(self) -> dict:
+        records = self._read_prefs().get("independent_backups", {})
+        if not isinstance(records, dict):
+            raise ValueError("独立备份记录格式无效")
+        recent = records.get(str(self._vault_path))
+        if recent:
+            if not isinstance(recent, dict) or not all(isinstance(recent.get(k), str) for k in ("path", "time")):
+                raise ValueError("独立备份路径或时间格式无效")
+            recent = {**recent, "available": Path(recent["path"]).is_file()}
+        snapshots = self.list_backups()
+        return {
+            "vault_path": str(self._vault_path),
+            "available": self.exists(),
+            "latest_snapshot": snapshots[0]["created_at"] if snapshots else "",
+            "snapshot_count": len(snapshots),
+            "last_backup": recent,
+        }
 
     @staticmethod
     def _compute_file_hash(path: Path) -> str:
@@ -208,6 +260,7 @@ class VaultStorage:
         return raw.decode("utf-8"), hashlib.sha256(raw).hexdigest()
 
     def accept_revision(self, revision: str) -> None:
+        self.open_error = ""
         self._last_written_hash = revision
         self._external_changed = False
 

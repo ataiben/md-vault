@@ -150,6 +150,8 @@
     restoreLoginWindow();
     state.viewRevision++;
     if ($("csv-preview")) api().cancel_csv_import($("csv-preview").dataset.previewId);
+    const transfer = $("modal-body").querySelector("[data-transfer]");
+    if (transfer) api().cancel_transfer(transfer.dataset.transfer);
     if ($("quick-query") && state.globalSearchActive) finishGlobalSearch(returnFocus !== false);
     $("modal-overlay").classList.add("hidden");
     $("modal-card").classList.remove("wide");
@@ -717,7 +719,7 @@
       if (status.close_error) showToast(status.close_error, "error");
       if (status.prefs_error) showToast(status.prefs_error, "error");
       if (!knownAction) showToast("关闭行为设置无效，本次将询问如何关闭窗口", "error");
-      if (status.exists && status.quick_unlock?.automatic) await unlockWithDevice();
+      if (!status.vault_issue && status.exists && status.quick_unlock?.automatic) await unlockWithDevice();
       renderUpdateIndicators();
       if (state.autoCheckUpdates && !state.startupUpdateChecked) {
         setTimeout(runSilentStartupUpdateCheck, 1200);
@@ -788,7 +790,18 @@
     $("unlock-error").classList.add("hidden");
     $("create-error").classList.add("hidden");
 
-    if (status.exists) {
+    const issue = status.vault_issue;
+    $("vault-recovery").classList.toggle("hidden", !issue);
+    $("vault-issue").textContent = issue;
+    $("btn-auth-open-existing").textContent = issue ? "重新定位原库" : "打开已有库";
+    $("btn-auth-choose-new").textContent = issue ? "另建密码库" : "更改保存位置";
+    $("auth-migration-hint").textContent = !issue && !status.exists
+      ? "用过旧版？打开原来的 .md 文件，或" : "换机或找回数据？";
+    if (issue) {
+      $("unlock-form").classList.add("hidden");
+      $("create-form").classList.add("hidden");
+      $("btn-auth-retry").focus();
+    } else if (status.exists) {
       $("unlock-form").classList.remove("hidden");
       $("create-form").classList.add("hidden");
       $("unlock-vault-name").textContent = state.vaultName;
@@ -829,7 +842,10 @@
     renderUpdateIndicators();
     syncAutoLockLabel();
 
-    if (!isWorkspaceUnlocked()) clearAuthPasswords();
+    if (!isWorkspaceUnlocked()) {
+      clearAuthPasswords();
+      if (res.warning) showToast(res.warning, "error");
+    }
     $("auth-screen").classList.add("hidden");
     $("app-workspace").classList.remove("hidden");
     $("header-vault-name").textContent = state.vaultName;
@@ -4256,16 +4272,7 @@
 
     const exportMdBtn = $("btn-ie-export-md");
     if (exportMdBtn) {
-      exportMdBtn.addEventListener("click", async () => {
-        const res = await api().export_vault_file("encrypted_md", "");
-        if (!res || res.cancelled) return;
-        if (res.ok) {
-          closeModal();
-          showToast(`加密 Markdown 备份已导出（共 ${res.entry_count} 条记录）`, "success");
-        } else {
-          showToast(res.error || "导出失败", "error");
-        }
-      });
+      exportMdBtn.addEventListener("click", () => transferUI.save(exportMdBtn));
     }
 
     const exportCsvBtn = $("btn-ie-export-csv");
@@ -4277,8 +4284,10 @@
           $("ie-export-mpw").focus();
           return;
         }
-        const res = await api().export_vault_file("plaintext_csv", mpw);
-        if (!res || res.cancelled) return;
+        exportCsvBtn.disabled = true;
+        const res = await sessionResult(api().export_vault_file("plaintext_csv", mpw));
+        exportCsvBtn.disabled = false;
+        if (!res || res.cancelled || !exportCsvBtn.isConnected) return;
         if (res.ok) {
           $("ie-export-mpw").value = "";
           closeModal();
@@ -4558,6 +4567,12 @@
     });
 
     // Auth file chooser actions
+    $("btn-auth-retry").addEventListener("click", async () => {
+      const status = await sessionResult(api().get_status());
+      if (status) renderAuthStatus(status);
+    });
+    $("btn-auth-recover").addEventListener("click", () => transferUI.choose());
+    $("btn-auth-snapshots").addEventListener("click", () => transferUI.choose(true));
     $("btn-auth-open-existing").addEventListener("click", async () => {
       const res = await api().choose_existing_vault_file();
       if (res.ok) renderAuthStatus(res);
@@ -4702,6 +4717,10 @@
     $("btn-switch-vault").addEventListener("click", () => {
       closeSettingsPopover();
       openSwitchVaultModal();
+    });
+    $("btn-transfer").addEventListener("click", () => {
+      closeSettingsPopover();
+      beforeLeavingEditor(transferUI.overview);
     });
     if ($("btn-import-export")) {
       $("btn-import-export").addEventListener("click", () => {
@@ -5033,6 +5052,7 @@
 
   // External file modification hook invoked from Python FileWatcher
   window.onExternalVaultChanged = function () {
+    if (!isWorkspaceUnlocked()) return;
     const syncBtn = $("btn-sync-external");
     if (syncBtn) syncBtn.classList.remove("hidden");
     showToast("检测到外部编辑器更新了 .md 文件，可点击顶部黄色按钮同步", "info");
@@ -5067,6 +5087,10 @@
     }
   }
 
+  const transferUI = window.createTransferUI({
+    $, state, api, escapeHtml, openModal, closeModal, showToast, sessionResult,
+    renderAuthStatus, openBackupHistoryModal,
+  });
   const organization = window.createOrganization({
     $, state, api, escapeHtml, openModal, closeModal, showToast, workspaceResult, sessionResult,
     openEditorById, openBatchEdit, applyOrganization, openConflictModal, formatUpgradeHint,

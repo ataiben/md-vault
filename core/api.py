@@ -15,8 +15,6 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 from uuid import uuid4
 
-import yaml
-
 from core import desktop, global_search, quick_unlock
 from core.browser_bridge import local_root, validate_origins
 from core.browser_settings import BrowserLink
@@ -74,8 +72,24 @@ from core.totp import (
     extract_totp_from_text, generate_totp_token, parse_totp_config, recovery_codes, recovery_notes,
     set_code_used,
 )
+from core.transfer import encode_backup, verify_backup, write_new_file
 from core.updater import apply_update_and_prepare_restart, check_for_updates
 from core.version import __version__
+
+
+def _read_existing_vault(markdown: str) -> VaultDocument:
+    doc = loads_vault(markdown)
+    if bool(doc.header.salt) != bool(doc.header.verifier):
+        raise ValueError("密码库头部缺少盐值或校验信息，请从完整备份恢复")
+    # Plain Markdown headings also parse as categories and entries. Initializing
+    # such a note would replace its unrecognized paragraphs with an empty vault.
+    if not doc.header.salt and not any(
+        e.username or e.password or e.totp_secret or e.two_fa_recovery or e.private_fields
+        or e.security_questions or e.login_via or e.phone or e.recovery_email
+        for e in doc.entries
+    ):
+        raise ValueError("未找到密码库头部或可识别的账号字段。请选择原密码库或加密备份。")
+    return doc
 
 
 def _build_starter_entries(crypto: CryptoEngine) -> tuple[List[str], List[AccountEntry]]:
@@ -162,6 +176,7 @@ class VaultApi:
         self._global_search = None
         self._browser_link: Optional[BrowserLink] = None
         self._backup_preview: Optional[BackupPreview] = None
+        self._transfer = None
         self._csv_preview = None
         self._undo = None
         self._duplicate_preview = None
@@ -386,10 +401,7 @@ class VaultApi:
     def _read_external(self) -> tuple[VaultDocument, str, bool]:
         assert self._crypto is not None and self._doc is not None
         raw, revision = self._storage.read_snapshot()
-        try:
-            remote = loads_vault(raw)
-        except yaml.YAMLError as exc:
-            raise ValueError("外部文件的 Markdown 头部格式无效") from exc
+        remote = loads_vault(raw)
         if not remote.header.verifier or remote.header.salt != self._doc.header.salt:
             raise CryptoIntegrityError("外部文件缺少验证信息或已更换主密码，请先锁定并重新解锁")
         if self._crypto.decrypt_token(remote.header.verifier, aad=VERIFIER_AAD) not in VALID_VERIFIERS:
@@ -494,19 +506,30 @@ class VaultApi:
         """Return initial boot status of the vault."""
         with self._lock:
             exists = self._storage.exists()
+            issue = ""
             vault_name = "我的账号密码库"
             doc = self._doc
             if self._doc is not None:
                 vault_name = self._doc.header.vault_name
             elif exists:
                 try:
-                    doc = loads_vault(self._storage.read_markdown())
+                    doc = _read_existing_vault(self._storage.read_markdown())
                     vault_name = doc.header.vault_name
-                except Exception:
-                    pass
+                except OSError as exc:
+                    issue = self._storage.open_error or f"无法读取文件，请检查同步状态和权限。{exc}"
+                except UnicodeDecodeError:
+                    issue = "文件不是 UTF-8 格式的 Markdown 密码库，请核对文件。"
+                except ValueError as exc:
+                    issue = str(exc)
+            else:
+                try:
+                    issue = self._storage.missing_reason()
+                except OSError as exc:
+                    issue = f"无法检查密码库位置，请检查磁盘权限。{exc}"
             return {
                 "ok": True,
                 "exists": exists,
+                "vault_issue": issue,
                 "quick_unlock": quick_unlock.status(doc.header.salt if doc else ""),
                 "quick_search_shortcut": self._storage.quick_search_shortcut,
                 "close_action": self._storage.close_action,
@@ -638,6 +661,8 @@ class VaultApi:
             try:
                 if self._storage.exists():
                     raise FileExistsError("目标已存在，请打开已有库或选择空文件")
+                if self._storage.missing_reason():
+                    raise OSError("请先检查原密码库，或明确选择新文件位置再建库")
                 self._storage.write_markdown(md_text)
             except (OSError, ExternalConflictError) as exc:
                 engine.lock()
@@ -647,7 +672,16 @@ class VaultApi:
             self._crypto = engine
             self._doc = doc
             self._base_doc = doc.model_copy(deep=True)
-            return self._serialize_unlocked_state()
+            return self._opened_state()
+
+    def _opened_state(self, auto_sealed: bool = False) -> Dict[str, Any]:
+        self._transfer = None
+        result = self._serialize_unlocked_state(auto_sealed)
+        try:
+            self._storage.mark_vault_opened()
+        except OSError as exc:
+            result["warning"] = f"已打开，但未能记住此密码库。{exc}"
+        return result
 
     def unlock_vault(self, master_password: str) -> Dict[str, Any]:
         """Unlock existing Markdown vault and auto-seal any plaintext credentials."""
@@ -657,14 +691,12 @@ class VaultApi:
 
             try:
                 raw_md, revision = self._storage.read_snapshot()
-                doc = loads_vault(raw_md)
-            except Exception as exc:
+                doc = _read_existing_vault(raw_md)
+            except (OSError, ValueError) as exc:
                 return {"ok": False, "error": f"解析 Markdown 文件失败: {exc}"}
 
             # Support unlocking a hand-crafted Markdown file that hasn't initialized salt/verifier yet
-            if not doc.header.salt or not doc.header.verifier:
-                if doc.header.salt or doc.header.verifier:
-                    return {"ok": False, "error": "密码库头部缺少盐值或校验信息，请从完整备份恢复"}
+            if not doc.header.salt:
                 policy_error = validate_master_password_policy(master_password)
                 if policy_error:
                     return {"ok": False, "error": policy_error}
@@ -717,7 +749,7 @@ class VaultApi:
         self._crypto = engine
         self._doc = doc
         self._base_doc = doc.model_copy(deep=True)
-        return self._serialize_unlocked_state(auto_sealed=initializing or was_sealed)
+        return self._opened_state(auto_sealed=initializing or was_sealed)
 
     def unlock_with_device(self) -> Dict[str, Any]:
         with self._lock:
@@ -773,6 +805,7 @@ class VaultApi:
             self._doc = None
             self._base_doc = None
             self._backup_preview = None
+            self._transfer = None
             self._csv_preview = None
             self._undo = self._duplicate_preview = None
             return self.get_status()
@@ -832,7 +865,7 @@ class VaultApi:
                             if not fields:
                                 continue
                             item["fields"] = [FIELD_LABELS[k] for k in fields]
-                except (OSError, ValueError, CryptoError, yaml.YAMLError) as exc:
+                except (OSError, ValueError, CryptoError) as exc:
                     item["error"] = f"快照无法读取（{type(exc).__name__}）"
                 enriched.append(item)
             return {"ok": True, "backups": enriched}
@@ -851,8 +884,6 @@ class VaultApi:
                 changes = preview.verify(self._crypto, backup_password)
             except InvalidMasterPasswordError:
                 return {"ok": False, "requires_backup_password": True, "error": "历史主密码不正确或快照校验失败"}
-            except yaml.YAMLError:
-                return {"ok": False, "error": "快照的 Markdown 头部格式无效"}
             except (OSError, ValueError, CryptoError) as exc:
                 return {"ok": False, "error": f"无法验证该快照: {exc}"}
             self._backup_preview = preview
@@ -1952,6 +1983,90 @@ class VaultApi:
                 "entry_count": len(plain_entries),
             }
 
+    def backup_status(self) -> Dict[str, Any]:
+        with self._lock:
+            if self._doc is None:
+                return {"ok": False, "error": "密码库已锁定"}
+            try:
+                status = self._storage.backup_status()
+            except (OSError, ValueError) as exc:
+                return {"ok": False, "error": f"读取备份状态失败：{exc}"}
+            return {"ok": True, **status, "updated_at": self._doc.header.updated_at,
+                    "entry_count": len(self._doc.entries)}
+
+    def choose_backup_file(self, snapshots: bool = False) -> Dict[str, Any]:
+        """Only files explicitly selected in the native dialog may be checked."""
+        import webview
+
+        directory = self._storage.backup_dir if snapshots else self._storage.vault_path.parent
+        if snapshots and not directory.is_dir():
+            return {"ok": False, "error": "原目录中未找到本机快照，请选择其他位置的备份"}
+        token = uuid4().hex
+        with self._lock:
+            self._transfer = (token, None, None)
+        chosen = self._window.create_file_dialog(
+            webview.FileDialog.OPEN if hasattr(webview, "FileDialog") else webview.OPEN_DIALOG,
+            directory=str(directory if directory.is_dir() else Path.home()),
+            allow_multiple=False, file_types=("Markdown 备份 (*.md)",),
+        )
+        with self._lock:
+            if not self._transfer or self._transfer[0] != token:
+                return {"ok": False, "error": "密码库状态已变化，请重新选择备份"}
+            if not chosen:
+                self._transfer = None
+                return {"ok": False, "cancelled": True}
+            path = Path(chosen[0] if isinstance(chosen, (tuple, list)) else chosen)
+            self._transfer = (token, path, None)
+            return {"ok": True, "token": token, "path": str(path)}
+
+    def cancel_transfer(self, token: str) -> None:
+        with self._lock:
+            if self._transfer and self._transfer[0] == token:
+                self._transfer = None
+
+    def check_backup(self, token: str, password: str) -> Dict[str, Any]:
+        with self._lock:
+            if not self._transfer or self._transfer[0] != token or not self._transfer[1]:
+                return {"ok": False, "error": "请重新选择要检查的备份"}
+            path = self._transfer[1]
+            self._transfer = (token, path, None)
+            try:
+                verified = verify_backup(path, password)
+            except (ValueError, OSError, CryptoError) as exc:
+                return {"ok": False, "error": f"验证备份失败：{exc}"}
+            self._transfer = (token, path, verified)
+            return {"ok": True, **verified.summary}
+
+    def restore_backup_copy(self, token: str) -> Dict[str, Any]:
+        import webview
+
+        with self._lock:
+            if not self._transfer or self._transfer[0] != token or not self._transfer[2]:
+                return {"ok": False, "error": "请先验证备份"}
+            verified = self._transfer[2]
+            directory = self._storage.vault_path.parent
+        chosen = self._window.create_file_dialog(
+            webview.FileDialog.SAVE if hasattr(webview, "FileDialog") else webview.SAVE_DIALOG,
+            directory=str(directory if directory.is_dir() else Path.home()),
+            save_filename="accounts_restored.md", file_types=("Markdown 密码库 (*.md)",),
+        )
+        if not chosen:
+            return {"ok": False, "cancelled": True}
+        target = Path(chosen[0] if isinstance(chosen, (tuple, list)) else chosen)
+        if target.suffix.lower() != ".md":
+            target = target.with_suffix(".md")
+        with self._lock:
+            if not self._transfer or self._transfer[2] is not verified:
+                return {"ok": False, "error": "恢复预览已失效，请重新验证备份"}
+            try:
+                verified.restore_as(target)
+            except (OSError, ValueError) as exc:
+                return {"ok": False, "error": f"未能恢复到新文件：{exc}"}
+            result = self._switch_vault_path(target)
+            if not result["ok"]:
+                result["error"] = f"副本已保存到 {target}，{result['error']}"
+            return result
+
     def export_vault_file(
         self, export_format: str = "encrypted_md", master_password: str = ""
     ) -> Dict[str, Any]:
@@ -1960,17 +2075,9 @@ class VaultApi:
         with self._lock:
             if self._doc is None or self._crypto is None or not self._crypto.is_unlocked:
                 return {"ok": False, "error": "密码库已锁定"}
-            if fmt == "plaintext_csv":
-                csv_res = self.export_csv_content(master_password)
-                if not csv_res.get("ok"):
-                    return csv_res
-                export_payload = csv_res["csv_text"]
-                entry_count = csv_res["entry_count"]
-            elif fmt == "encrypted_md":
-                export_payload = dumps_vault(self._doc)
-                entry_count = len(self._doc.entries)
-            else:
+            if fmt not in ("plaintext_csv", "encrypted_md"):
                 return {"ok": False, "error": f"不支持的导出格式: {export_format}"}
+            current = self._doc
 
         if self._window is None:
             return {"ok": False, "error": "窗口尚未就绪"}
@@ -1988,12 +2095,12 @@ class VaultApi:
             default_name = f"md_vault_export_{stamp}.csv"
             file_types = ("CSV 表格文件 (*.csv)",)
             suffix = ".csv"
-            encoding = "utf-8-sig"
+
         else:
             default_name = f"{self._storage.vault_path.stem}_backup_{stamp}.md"
             file_types = ("加密 Markdown 备份 (*.md)",)
             suffix = ".md"
-            encoding = "utf-8"
+
 
         result = self._window.create_file_dialog(
             save_mode,
@@ -2009,16 +2116,29 @@ class VaultApi:
         if chosen.suffix.lower() != suffix:
             chosen = chosen.with_suffix(suffix)
 
-        try:
-            chosen.write_text(export_payload, encoding=encoding)
-            return {
-                "ok": True,
-                "export_path": str(chosen),
-                "entry_count": entry_count,
-                "format": fmt,
-            }
-        except Exception as exc:
-            return {"ok": False, "error": f"导出文件写入失败: {exc}"}
+        with self._lock:
+            if current is not self._doc:
+                return {"ok": False, "error": "密码库已修改、锁定或切换，请重新导出"}
+            try:
+                if fmt == "plaintext_csv":
+                    csv_res = self.export_csv_content(master_password)
+                    if not csv_res["ok"]:
+                        return csv_res
+                    entry_count = csv_res["entry_count"]
+                    payload = csv_res["csv_text"].encode("utf-8-sig")
+                else:
+                    entry_count = len(current.entries)
+                    payload = encode_backup(current, self._crypto)
+                write_new_file(chosen, payload)
+            except (OSError, ValueError, CryptoError) as exc:
+                return {"ok": False, "error": f"导出文件失败：{exc}"}
+            response = {"ok": True, "export_path": str(chosen), "entry_count": entry_count, "format": fmt}
+            if fmt == "encrypted_md":
+                try:
+                    self._storage.remember_backup(chosen)
+                except OSError as exc:
+                    response["warning"] = f"备份已保存，但未能记住此次备份位置。{exc}"
+            return response
 
     def copy_to_clipboard(
         self,
@@ -2326,6 +2446,12 @@ class VaultApi:
             return {"ok": False, "cancelled": True}
 
         chosen = Path(result[0] if isinstance(result, (list, tuple)) else result)
+        if not chosen.is_file():
+            return {"ok": False, "error": "所选文件已不可用，请检查同步盘或重新选择"}
+        try:
+            _read_existing_vault(chosen.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": f"无法打开所选文件，原密码库未切换。{exc}"}
         return self._switch_vault_path(chosen)
 
     def choose_new_vault_location(self) -> Dict[str, Any]:
@@ -2336,9 +2462,7 @@ class VaultApi:
 
         save_mode = webview.FileDialog.SAVE if hasattr(webview, "FileDialog") else webview.SAVE_DIALOG
         dialog_dir = self._storage.vault_path.parent
-        try:
-            dialog_dir.mkdir(parents=True, exist_ok=True)
-        except Exception:
+        if not dialog_dir.is_dir():
             dialog_dir = Path.home()
 
         result = self._window.create_file_dialog(
