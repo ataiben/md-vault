@@ -23,7 +23,7 @@
     loginStep: null,
     compactSupported: false,
     closeAction: "ask",
-    closing: false,
+    closing: null,
     filterType: "all", // "all" | "favorite" | "health" | "category" | "expiry"
     today: localDay(),
     filterCategory: "",
@@ -958,9 +958,7 @@
   function chooseWindowAction(action, remember) {
     clearLoginStep();
     $("close-dialog").close();
-    const proceed = async () => {
-      if (state.closing) return;
-      state.closing = true;
+    const perform = async () => {
       try {
         if (remember) await saveCloseAction(action);
         if (action === "quit") {
@@ -971,8 +969,11 @@
         }
       } catch (error) {
         showClosePrompt(error.message);
-      } finally {
-        state.closing = false;
+      }
+    };
+    const proceed = () => {
+      if (!state.closing) {
+        state.closing = perform().finally(() => { state.closing = null; });
       }
     };
     if (action === "quit" || state.lockOnMinimize) {
@@ -982,7 +983,9 @@
     }
   }
 
-  window.onWindowCloseRequested = function () {
+  window.onWindowCloseRequested = async function () {
+    // The tray can restore the window before the previous hide has returned to JS.
+    if (state.closing) await state.closing;
     $("code-dialog").close("cancel");
     const dialog = $("close-dialog");
     if (dialog.open || state.closing) return;

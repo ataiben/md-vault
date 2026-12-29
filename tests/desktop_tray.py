@@ -93,12 +93,15 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
             js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))")
             assert js("!el('close-dialog').open && el('quick-query').value==='Sample'")
             js("el('btn-modal-close').click()")
-            ask()
-            js("el('close-background').click()")
-            hidden()
-            assert api._storage.close_action == "ask" and api._global_search is None
-            menu(0)
-            wait(lambda: user.IsWindowVisible(hwnd), "tray restore without shortcut")
+            # Restore as soon as the window disappears. A new close must work even
+            # while the previous background request is returning through WebView.
+            for _ in range(4):
+                ask()
+                js("el('close-background').click()")
+                hidden()
+                assert api._storage.close_action == "ask" and api._global_search is None
+                menu(0)
+                wait(lambda: user.IsWindowVisible(hwnd), "tray restore without shortcut")
 
             # A registration conflict must not disable the independent close handler.
             assert user.RegisterHotKey(None, 97, 0x4003, ord("K"))
