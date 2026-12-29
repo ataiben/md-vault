@@ -14,6 +14,8 @@ import pytest
 from core.api import VaultApi
 from core.updater import (
     _extract_windows_exe_from_zip,
+    _macos_swap_commands,
+    apply_update_and_prepare_restart,
     _spawn_windows_powershell,
     _windows_hidden_creationflags,
     build_clean_subprocess_env,
@@ -129,6 +131,46 @@ def test_sha256_verification_and_windows_zip_extraction(tmp_path: Path):
     assert "中文目录''测试" in ps
 
 
+def test_update_requires_checksum_before_staging(tmp_path: Path):
+    # Use urllib's real file handler and real verification, without installing anything.
+    asset = tmp_path / "MD-Vault-Windows-x64.zip"
+    asset.write_bytes(os.urandom(256))
+    sums = tmp_path / "SHA256SUMS.txt"
+    info = {"asset_name": asset.name, "download_url": asset.as_uri()}
+    absent = apply_update_and_prepare_restart(tmp_path, info)
+    assert not absent["ok"] and "缺少 SHA256SUMS.txt" in absent["error"]
+    info["sha256_url"] = sums.as_uri()
+    unavailable = apply_update_and_prepare_restart(tmp_path, info)
+    assert not unavailable["ok"] and "SHA256SUMS.txt" in unavailable["error"]
+    sums.write_text(f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  other.zip\n", encoding="utf-8")
+    unlisted = apply_update_and_prepare_restart(tmp_path, info)
+    assert not unlisted["ok"] and "未找到" in unlisted["error"]
+    sums.write_text(f"{'0' * 64}  {asset.name}\n", encoding="utf-8")
+    corrupt = apply_update_and_prepare_restart(tmp_path, info)
+    assert not corrupt["ok"] and "SHA-256" in corrupt["error"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="The macOS updater uses /bin/sh and mv")
+@pytest.mark.parametrize("incoming", [True, False])
+def test_macos_bundle_swap_retains_previous_copy(tmp_path: Path, incoming):
+    target = tmp_path / "Local user's MD-Vault.app"
+    target.mkdir()
+    (target / "original").write_text("installed", encoding="utf-8")
+    staged = tmp_path / "MD-Vault.app"
+    previous = tmp_path / "previous.app"
+    if incoming:
+        staged.mkdir()
+        (staged / "new").write_text("new", encoding="utf-8")
+    commands = _macos_swap_commands(target, staged, previous)
+    result = subprocess.run(["/bin/sh", "-c", commands], capture_output=True, timeout=5)
+    if incoming:
+        assert result.returncode == 0
+        assert (target / "new").is_file() and (previous / "original").is_file()
+    else:
+        assert result.returncode == 1
+        assert (target / "original").is_file() and not previous.exists()
+
+
 def test_auto_update_preference_persistence(tmp_path: Path):
     api = VaultApi(tmp_path)
     assert api.get_status()["auto_check_updates"] is True
@@ -207,3 +249,22 @@ def test_windows_powershell_swap_and_relaunch_e2e(tmp_path: Path, monkeypatch):
     assert not temp_dir.exists(), "Temporary update folder was not cleaned up"
     marker_content = marker_file.read_text(encoding="utf-8").strip()
     assert marker_content == "UPDATED_MEI="
+    assert not list(app_dir.glob("*.bak"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell self-update E2E test")
+def test_windows_missing_download_preserves_installed_file(tmp_path: Path):
+    target = tmp_path / "Original.cmd"
+    marker = tmp_path / "original_restarted.txt"
+    original = f'@echo off\r\necho RETAINED> "{marker}"\r\n'.encode("utf-8")
+    target.write_bytes(original)
+    temp_dir = tmp_path / "staging"
+    temp_dir.mkdir()
+    _spawn_windows_powershell(build_windows_updater_ps_script(
+        99999999, tmp_path / "unavailable.cmd.new", target, temp_dir,
+    ))
+    deadline = time.monotonic() + 10
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert target.read_bytes() == original
+    assert marker.exists() and not temp_dir.exists()

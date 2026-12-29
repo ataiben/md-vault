@@ -192,7 +192,7 @@ def check_for_updates(
     has_update = is_newer_version(latest_tag, current_version)
 
     can_self_update = install_mode in ("frozen_win", "frozen_mac") and bool(
-        release_info["download_url"]
+        release_info["download_url"] and release_info["sha256_url"]
     )
     if install_mode == "git_source":
         can_self_update = True
@@ -330,12 +330,11 @@ def build_windows_updater_ps_script(
     """
     Build PowerShell script that waits for both the Python worker PID and any
     PyInstaller --onefile parent bootloader process holding target_exe, replaces
-    the executable (with NTFS .old rename fallback), cleans temp, and relaunches.
+    the executable in place, cleans temp, and relaunches.
     """
     # Escape single quotes for PowerShell single-quoted literal strings
     s_staged = str(staged_exe).replace("'", "''")
     s_target = str(target_exe).replace("'", "''")
-    s_bak = str(target_exe.with_name(target_exe.name + ".old")).replace("'", "''")
     s_workdir = str(target_exe.parent).replace("'", "''")
     s_temp = str(temp_dir).replace("'", "''")
 
@@ -344,7 +343,6 @@ $ErrorActionPreference = 'Stop'
 Remove-Item Env:_MEI*, Env:_PYI*, Env:PYTHON* -ErrorAction SilentlyContinue
 $target = '{s_target}'
 $staged = '{s_staged}'
-$bak = '{s_bak}'
 $workdir = '{s_workdir}'
 $tempDir = '{s_temp}'
 
@@ -356,32 +354,41 @@ if ($procName) {{
         Wait-Process -Timeout 20 -ErrorAction SilentlyContinue
 }}
 
-$swapped = $false
+# The staged file is on the same volume. Never move the working copy out
+# of the way if the staged download is missing or the executable is in use.
+$backup = $target + '.' + [Guid]::NewGuid().ToString('N') + '.bak'
 for ($i = 0; $i -lt 40; $i++) {{
+    if (-not (Test-Path -LiteralPath $staged -PathType Leaf)) {{ break }}
     try {{
-        Move-Item -LiteralPath $staged -Destination $target -Force -ErrorAction Stop
-        $swapped = $true
+        [System.IO.File]::Replace($staged, $target, $backup)
+        Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
         break
     }} catch {{
-        try {{
-            if (Test-Path -LiteralPath $bak) {{
-                Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $backup) {{
+            if (-not (Test-Path -LiteralPath $target)) {{
+                Move-Item -LiteralPath $backup -Destination $target
             }}
-            Move-Item -LiteralPath $target -Destination $bak -Force -ErrorAction Stop
-            Move-Item -LiteralPath $staged -Destination $target -Force -ErrorAction Stop
-            Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
-            $swapped = $true
             break
-        }} catch {{}}
+        }}
         Start-Sleep -Milliseconds 300
     }}
 }}
 
 Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
-if ($swapped -or (Test-Path -LiteralPath $target)) {{
+if (Test-Path -LiteralPath $target) {{
     Start-Process -FilePath $target -WorkingDirectory $workdir
 }}
 """.strip()
+
+
+def _macos_swap_commands(target: Path, staged: Path, previous: Path) -> str:
+    """All three paths are on one volume so each directory move is a rename."""
+    current, incoming, backup = (shlex.quote(str(path)) for path in (target, staged, previous))
+    return f"""mv {current} {backup} || exit 1
+if ! mv {incoming} {current}; then
+    mv {backup} {current} || exit 2
+    exit 1
+fi"""
 
 
 def _spawn_windows_powershell(ps_script: str) -> None:
@@ -478,7 +485,20 @@ Start-Process -FilePath '{s_py}' -ArgumentList '"{s_app}"' -WorkingDirectory '{s
     if not download_url:
         return {"ok": False, "error": "未找到适配当前操作系统的安装包下载链接"}
 
-    temp_dir = Path(tempfile.mkdtemp(prefix="md_vault_update_"))
+    if not sha256_url:
+        return {"ok": False, "error": "发布包缺少 SHA256SUMS.txt，已停止自动更新，请稍后重试"}
+
+    target_app = None
+    if install_mode == "frozen_mac":
+        target_app = _find_macos_app_bundle(Path(sys.executable))
+        if target_app is None:
+            return {"ok": False, "error": "未能定位当前 macOS .app 应用包路径"}
+    try:
+        # Keep the original application available until the incoming bundle is in place.
+        parent = target_app.parent if target_app else None
+        temp_dir = Path(tempfile.mkdtemp(prefix=".md_vault_update_", dir=parent))
+    except OSError as exc:
+        return {"ok": False, "error": f"无法创建更新目录，请检查安装位置的写入权限。{exc}"}
     zip_path = temp_dir / (asset_name or "update.zip")
 
     try:
@@ -486,20 +506,13 @@ Start-Process -FilePath '{s_py}' -ArgumentList '"{s_app}"' -WorkingDirectory '{s
             progress_cb("正在连接 GitHub 下载新版安装包...", 5)
         _download_file_with_progress(download_url, zip_path, progress_cb=progress_cb)
 
-        if sha256_url:
-            if progress_cb:
-                progress_cb("正在校验 SHA-256 数字签名完整性...", 88)
-            try:
-                req = urllib.request.Request(
-                    sha256_url, headers={"User-Agent": f"MD-Vault/{__version__}"}
-                )
-                with urllib.request.urlopen(req, timeout=12) as resp:
-                    sums_text = resp.read().decode("utf-8", errors="replace")
-                verify_sha256_from_sums(zip_path, asset_name, sums_text)
-            except urllib.error.HTTPError as exc:
-                # Older releases (< v0.2.0) did not publish SHA256SUMS.txt (404)
-                if exc.code != 404:
-                    raise
+        if progress_cb:
+            progress_cb("正在校验安装包 SHA-256…", 88)
+        req = urllib.request.Request(sha256_url, headers={"User-Agent": f"MD-Vault/{__version__}"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            sums_text = resp.read().decode("utf-8")
+        if not verify_sha256_from_sums(zip_path, asset_name, sums_text):
+            raise ValueError(f"SHA256SUMS.txt 中未找到 {asset_name} 的校验值，已停止安装")
 
         if install_mode == "frozen_win":
             if progress_cb:
@@ -520,11 +533,7 @@ Start-Process -FilePath '{s_py}' -ArgumentList '"{s_app}"' -WorkingDirectory '{s
                 progress_cb("准备就绪，正在重启进入新版本...", 100)
             return {"ok": True, "restart": True}
 
-        if install_mode == "frozen_mac":
-            target_app = _find_macos_app_bundle(Path(sys.executable))
-            if target_app is None:
-                raise RuntimeError("未能定位当前 macOS .app 应用包路径")
-
+        if target_app is not None:
             if progress_cb:
                 progress_cb("正在解压 macOS 应用包...", 92)
             extract_dir = temp_dir / "extracted"
@@ -533,19 +542,15 @@ Start-Process -FilePath '{s_py}' -ArgumentList '"{s_app}"' -WorkingDirectory '{s
                 ["/usr/bin/ditto", "-x", "-k", str(zip_path), str(extract_dir)],
                 check=True,
             )
-            apps = list(extract_dir.glob("*.app"))
-            if not apps:
-                apps = list(extract_dir.rglob("*.app"))
-            if not apps:
-                raise RuntimeError("更新压缩包中未找到 MD-Vault.app")
-
-            new_app = apps[0]
+            new_app = extract_dir / "MD-Vault.app"
+            if not os.access(new_app / "Contents" / "MacOS" / "MD-Vault", os.X_OK):
+                raise RuntimeError("更新压缩包中未找到可运行的 MD-Vault.app")
             subprocess.run(["/usr/bin/xattr", "-cr", str(new_app)], check=False)
 
             sh_script = temp_dir / "apply_mac_update.sh"
             pid = os.getpid()
             q_target = shlex.quote(str(target_app))
-            q_new = shlex.quote(str(new_app))
+            swap = _macos_swap_commands(target_app, new_app, temp_dir / "previous.app")
             q_temp = shlex.quote(str(temp_dir))
             sh_script.write_text(
                 f"""#!/bin/sh
@@ -556,9 +561,8 @@ for i in $(seq 1 40); do
     fi
     sleep 0.3
 done
-rm -rf {q_target}
-mv {q_new} {q_target}
-open {q_target}
+{swap}
+open {q_target} || exit 3
 rm -rf {q_temp}
 """,
                 encoding="utf-8",
