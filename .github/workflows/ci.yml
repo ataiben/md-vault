@@ -46,6 +46,15 @@ jobs:
         shell: bash
         run: |
           python -m pip install "pywebview>=5.0"
-          python -m pytest -q tests/desktop_tray.py
-          python -m pytest -q tests/desktop_smoke.py
-          python -m pytest -q tests/desktop_journeys.py
+          status=0
+          python -m pytest -q --tb=short tests/desktop_tray.py || status=1
+          python -m pytest -q --tb=short tests/desktop_smoke.py || status=1
+          python -m pytest -q --tb=short tests/desktop_journeys.py || status=1
+          exit "$status"
+
+      - name: Exercise macOS WebKit, close button and portable recovery
+        if: runner.os == 'macOS' && matrix.python-version == '3.12'
+        timeout-minutes: 5
+        run: |
+          python -m pip install "pywebview>=5.0"
+          python -m pytest -q --tb=short tests/desktop_journeys.py

@@ -184,8 +184,9 @@ def test_user_journeys(tmp_path):
     api._set_clipboard_text = lambda value, sensitive: clipboard.append(value)
     api._get_clipboard_text = lambda: clipboard[-1]
     page = Path(__file__).resolve().parents[1] / "ui" / "index.html"
-    window = webview.create_window("Journey", str(page), js_api=api, hidden=True, focus=False, width=940, height=600,
-                                   min_size=(940, 600))
+    # WebKit needs a window on a real screen to apply floating window bounds.
+    window = webview.create_window("Journey", str(page), js_api=api, hidden=sys.platform != "darwin",
+                                   focus=False, width=940, height=600, min_size=(940, 600))
     api._bind_window(window)
     result = Future()
 
@@ -208,6 +209,14 @@ def test_user_journeys(tmp_path):
             assert window.events.loaded.wait(15)
             js("window.el=id=>document.getElementById(id);void 0")
             wait("el('quick-key').textContent.length>0")
+            if sys.platform == "darwin":
+                from core.desktop import on_mac_main_thread
+
+                assert api._window_controls is not None
+                on_mac_main_thread(lambda: api._window_controls.button.performClick_(None))
+                wait("el('close-dialog').open")
+                js("el('close-cancel').click()")
+                assert not js("el('close-dialog').open")
             unlock()
             _login(js, wait, api, clipboard, login)
             _password_change(js, wait, api, clipboard, login, unlock)

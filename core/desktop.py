@@ -87,17 +87,16 @@ class _WindowsControls:
     def background(self):
         from System import Action
 
-        # Do not hide a window that the user cannot restore.
-        def hide():
-            if self.tray is None:
-                self._create_tray()
-            self.window.native.Hide()
-
         try:
-            self.window.native.Invoke(Action(hide))
+            form = self.window.native
+            if self.tray is None:
+                form.Invoke(Action(self._create_tray))
+            # Finish locking or masking while WebView can still deliver callbacks.
+            # A tray restore must never receive the previous hide's cleanup.
+            self.on_background()
+            form.Invoke(Action(form.Hide))
         except Exception as exc:
             raise OSError(f"无法将窗口收至系统托盘：{exc}") from exc
-        self.on_background()
 
     def compact(self, enable: bool):
         from System import Action

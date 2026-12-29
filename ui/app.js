@@ -23,7 +23,7 @@
     loginStep: null,
     compactSupported: false,
     closeAction: "ask",
-    closing: null,
+    closing: false,
     filterType: "all", // "all" | "favorite" | "health" | "category" | "expiry"
     today: localDay(),
     filterCategory: "",
@@ -958,22 +958,24 @@
   function chooseWindowAction(action, remember) {
     clearLoginStep();
     $("close-dialog").close();
-    const perform = async () => {
+    const proceed = async () => {
+      if (state.closing) return;
+      state.closing = true;
       try {
         if (remember) await saveCloseAction(action);
-        if (action === "quit") {
-          await api().quit_app();
-        } else {
-          const result = await api().run_in_background();
-          if (!result.ok) throw new Error(result.error);
-        }
+        if (action === "quit") return await api().quit_app();
+      } catch (error) {
+        return showClosePrompt(error.message);
+      } finally {
+        state.closing = false;
+      }
+      // A hidden WebView can defer the bridge response until long after a tray
+      // restore. The next close request must not depend on that response.
+      try {
+        const result = await api().run_in_background();
+        if (!result.ok) showClosePrompt(result.error);
       } catch (error) {
         showClosePrompt(error.message);
-      }
-    };
-    const proceed = () => {
-      if (!state.closing) {
-        state.closing = perform().finally(() => { state.closing = null; });
       }
     };
     if (action === "quit" || state.lockOnMinimize) {
@@ -983,9 +985,7 @@
     }
   }
 
-  window.onWindowCloseRequested = async function () {
-    // The tray can restore the window before the previous hide has returned to JS.
-    if (state.closing) await state.closing;
+  window.onWindowCloseRequested = function () {
     $("code-dialog").close("cancel");
     const dialog = $("close-dialog");
     if (dialog.open || state.closing) return;

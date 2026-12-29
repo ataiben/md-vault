@@ -43,7 +43,9 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
                 if predicate():
                     return
                 time.sleep(0.05)
-            raise AssertionError(label)
+            state = js("[document.visibilityState, el('close-dialog').open, document.activeElement?.id]")
+            raise AssertionError(f"{label} (visible={user.IsWindowVisible(hwnd)}, "
+                                 f"choice={api._storage.close_action}, webview={state})")
 
         def unlock():
             js("el('unlock-password').value=" + json.dumps(master) + "; el('unlock-form').requestSubmit()")
@@ -53,9 +55,9 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
             # SC_CLOSE follows the title-bar X and Alt+F4 path.
             assert user.PostMessageW(hwnd, 0x0112, 0xF060, 0)
 
-        def ask():
+        def ask(label="close prompt"):
             close_button()
-            wait(lambda: js("el('close-dialog').open"), "close prompt")
+            wait(lambda: js("el('close-dialog').open"), label)
             assert user.IsWindowVisible(hwnd)
 
         def hidden():
@@ -95,8 +97,8 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
             js("el('btn-modal-close').click()")
             # Restore as soon as the window disappears. A new close must work even
             # while the previous background request is returning through WebView.
-            for _ in range(4):
-                ask()
+            for index in range(4):
+                ask(f"close prompt on round {index + 1}")
                 js("el('close-background').click()")
                 hidden()
                 assert api._storage.close_action == "ask" and api._global_search is None
