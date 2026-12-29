@@ -371,6 +371,12 @@ def test_live_windows_clipboard_privacy_formats(tmp_path: Path):
             assert api._get_clipboard_text() == text
             for fmt in formats:
                 assert bool(user32.IsClipboardFormatAvailable(fmt)) is sensitive
+        assert api.copy_to_clipboard("Timed sample", 1, True)["ok"]
+        timer = api._clipboard_timer
+        assert api._win32_get_clipboard() == "Timed sample"
+        timer.join(timeout=5)
+        assert not timer.is_alive()
+        assert api._win32_get_clipboard() == ""
         assert api.copy_to_clipboard("Disposable sample", 30, True)["ok"]
         api._shutdown()
         assert api._win32_get_clipboard() == ""

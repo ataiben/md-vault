@@ -2167,7 +2167,7 @@ class VaultApi:
                 self._clipboard_timer = None
             self._clipboard_owner = None
             if auto_clear_seconds and auto_clear_seconds > 0:
-                # A native sequence number distinguishes even two copies of identical text.
+                # A per-copy marker distinguishes even two copies of identical text.
                 self._clipboard_owner = stamp if stamp is not None else str(text)
                 timer = threading.Timer(float(auto_clear_seconds), lambda: self._clear_owned_clipboard(timer))
                 timer.daemon = True
@@ -2187,7 +2187,7 @@ class VaultApi:
                     if self._get_clipboard_text() == owner:
                         self._set_clipboard_text("", sensitive=True)
                 elif sys.platform == "win32":
-                    self._win32_set_clipboard("", expected_sequence=owner)
+                    self._win32_set_clipboard("", expected_owner=owner)
                 elif sys.platform == "darwin":
                     from AppKit import NSPasteboard
                     pb = NSPasteboard.generalPasteboard()
@@ -2207,7 +2207,7 @@ class VaultApi:
                 self._clipboard_timer = None
 
     @staticmethod
-    def _set_clipboard_text(value: str, sensitive: bool = False) -> Optional[int]:
+    def _set_clipboard_text(value: str, sensitive: bool = False) -> int | bytes | None:
         if sys.platform == "darwin":
             if sensitive:
                 from AppKit import NSPasteboard, NSPasteboardTypeString  # type: ignore
@@ -2262,13 +2262,12 @@ class VaultApi:
 
     @staticmethod
     def _win32_set_clipboard(
-        value: str, sensitive: bool = False, *, expected_sequence: Optional[int] = None
-    ) -> Optional[int]:
+        value: str, sensitive: bool = False, *, expected_owner: Optional[bytes] = None
+    ) -> Optional[bytes]:
         import ctypes
 
         CF_UNICODETEXT = 13
         GMEM_MOVEABLE = 0x0002
-        GMEM_ZEROINIT = 0x0040
 
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
@@ -2279,6 +2278,8 @@ class VaultApi:
         user32.EmptyClipboard.restype = ctypes.c_int
         user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
         user32.SetClipboardData.restype = ctypes.c_void_p
+        user32.GetClipboardData.argtypes = [ctypes.c_uint]
+        user32.GetClipboardData.restype = ctypes.c_void_p
         user32.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
         user32.RegisterClipboardFormatW.restype = ctypes.c_uint
         user32.CloseClipboard.argtypes = []
@@ -2293,7 +2294,32 @@ class VaultApi:
         kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
         kernel32.GlobalFree.restype = ctypes.c_void_p
 
-        encoded = value.encode("utf-16-le") + b"\x00\x00"
+        kernel32.GlobalSize.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalSize.restype = ctypes.c_size_t
+
+        def format_id(name: str) -> int:
+            fmt = user32.RegisterClipboardFormatW(name)
+            if not fmt:
+                raise RuntimeError(f"无法注册剪贴板格式 {name}")
+            return fmt
+
+        def write_format(fmt: int, data: bytes, label: str) -> None:
+            block = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+            if not block:
+                raise MemoryError("剪贴板内存分配失败")
+            ptr = kernel32.GlobalLock(block)
+            if not ptr:
+                kernel32.GlobalFree(block)
+                raise MemoryError("剪贴板内存锁定失败")
+            try:
+                ctypes.memmove(ptr, data, len(data))
+            finally:
+                kernel32.GlobalUnlock(block)
+            if not user32.SetClipboardData(fmt, block):
+                kernel32.GlobalFree(block)
+                raise RuntimeError(f"无法写入剪贴板数据 {label}")
+
+        marker = format_id("MD-Vault.CopyId")
         opened = False
         for _ in range(5):
             if user32.OpenClipboard(None):
@@ -2303,46 +2329,34 @@ class VaultApi:
         if not opened:
             raise RuntimeError("无法打开系统剪贴板")
 
-        def _set_zero_dword_format(fmt_name: str) -> None:
-            fmt_id = user32.RegisterClipboardFormatW(fmt_name)
-            if not fmt_id:
-                raise RuntimeError(f"无法注册剪贴板隐私标记 {fmt_name}")
-            h_flag = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4)
-            if not h_flag:
-                raise MemoryError("剪贴板隐私标记分配失败")
-            if not user32.SetClipboardData(fmt_id, h_flag):
-                kernel32.GlobalFree(h_flag)
-                raise RuntimeError(f"无法写入剪贴板隐私标记 {fmt_name}")
-
         try:
-            # Compare and clear under the same OpenClipboard lock.
-            user32.GetClipboardSequenceNumber.restype = ctypes.c_uint
-            if expected_sequence is not None and user32.GetClipboardSequenceNumber() != expected_sequence:
-                return None
+            # CloseClipboard can advance Windows' sequence number. Compare a random
+            # copy ID while holding the same clipboard lock used to clear it.
+            if expected_owner is not None:
+                block = user32.GetClipboardData(marker)
+                if not block or kernel32.GlobalSize(block) < len(expected_owner):
+                    return None
+                ptr = kernel32.GlobalLock(block)
+                if not ptr:
+                    raise RuntimeError("无法读取剪贴板归属标记")
+                try:
+                    if ctypes.string_at(ptr, len(expected_owner)) != expected_owner:
+                        return None
+                finally:
+                    kernel32.GlobalUnlock(block)
+
             if not user32.EmptyClipboard():
                 raise RuntimeError("无法清空系统剪贴板")
-            if expected_sequence is not None:
+            if expected_owner is not None:
                 return None
-            # Do not publish sensitive text if any privacy marker fails.
             if sensitive:
-                _set_zero_dword_format("ExcludeClipboardContentFromMonitorProcessing")
-                _set_zero_dword_format("CanIncludeInClipboardHistory")
-                _set_zero_dword_format("CanUploadToCloudClipboard")
-            h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
-            if not h_mem:
-                raise MemoryError("剪贴板内存分配失败")
-            ptr = kernel32.GlobalLock(h_mem)
-            if not ptr:
-                kernel32.GlobalFree(h_mem)
-                raise MemoryError("剪贴板内存锁定失败")
-            try:
-                ctypes.memmove(ptr, encoded, len(encoded))
-            finally:
-                kernel32.GlobalUnlock(h_mem)
-            if not user32.SetClipboardData(CF_UNICODETEXT, h_mem):
-                kernel32.GlobalFree(h_mem)
-                raise RuntimeError("写入剪贴板数据失败")
-            return user32.GetClipboardSequenceNumber()
+                for name in ("ExcludeClipboardContentFromMonitorProcessing",
+                             "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"):
+                    write_format(format_id(name), bytes(4), name)
+            owner = uuid4().bytes
+            write_format(marker, owner, "归属标记")
+            write_format(CF_UNICODETEXT, value.encode("utf-16-le") + bytes(2), "文本")
+            return owner
         finally:
             user32.CloseClipboard()
 
