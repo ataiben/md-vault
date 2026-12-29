@@ -58,6 +58,7 @@ class AccountEntry(BaseModel):
     favorite: bool = False
     username: str = ""
     password: str = ""
+    pending_password: str = ""
     password_changed_at: Optional[str] = None
     phone: str = ""
     recovery_email: str = ""

@@ -60,6 +60,45 @@ def _login(js, wait, api, clipboard, login):
     js("el('btn-modal-close').click()")
 
 
+def _password_change(js, wait, api, clipboard, login, unlock):
+    eid = api.get_vault_data()["entries"][0]["id"]
+    js("el('btn-rotate').click()")
+    wait("el('modal-pw-output').textContent.length===20")
+    proposed = js("el('modal-pw-output').textContent")
+    js("el('modal-footer').lastChild.click()")
+    wait("!!el('rotation-actions') && el('toast-container').textContent.includes('暂存并复制')")
+    assert clipboard[-1] == proposed
+    assert api.reveal_entry_secret(eid, "password")["value"] == login
+    js("el('btn-lock-vault').click()")
+    wait("!el('auth-screen').classList.contains('hidden')")
+    assert not js("!!el('rotation-actions') || !!el('modal-pw-output')")
+    unlock()
+    assert js("!el('nav-pending').classList.contains('hidden') && el('count-pending').textContent==='1'")
+    js("el('nav-pending').click(); el('btn-rotate').click()")
+    assert js("!!el('rotation-actions')")
+    assert proposed not in js("document.body.innerText")
+    js("el('modal-footer').lastChild.click()")
+    wait("!el('rotation-actions') && el('count-pending').textContent==='0'")
+    assert api.reveal_entry_secret(eid, "password")["value"] == proposed
+    js("el('btn-rotate').click()")
+    wait("el('modal-pw-output').textContent.length===20")
+    js("el('modal-footer').lastChild.click()")
+    wait("!!el('rotation-actions')")
+    js("el('modal-footer').querySelector('.btn-danger-ghost').click()")
+    assert js("el('modal-title').textContent.includes('放弃')")
+    js("el('modal-footer').lastChild.click()")
+    wait("el('count-pending').textContent==='0' && !el('modal-body').textContent")
+    assert api.reveal_entry_secret(eid, "password")["value"] == proposed
+    js("document.querySelector('[data-filter-type=health]').click()")
+    wait("!!document.querySelector('[data-topic=\"2fa\"]')")
+    js("document.querySelector('[data-topic=\"2fa\"]').click()")
+    wait("document.activeElement===el('field-2fa')")
+    js("el('field-2fa').value='Temporary recovery note'; el('entry-editor').requestSubmit()")
+    wait("!el('health-view').classList.contains('hidden') && el('entry-editor').classList.contains('hidden')")
+    assert api.get_entry_for_edit(eid)["entry"]["two_fa_recovery"] == "Temporary recovery note"
+    js("document.querySelector('[data-filter-type=all]').click()")
+
+
 def test_user_journeys(tmp_path):
     api = VaultApi(tmp_path)
     api._storage.set_auto_check_updates(False)
@@ -99,6 +138,7 @@ def test_user_journeys(tmp_path):
             wait("el('quick-key').textContent.length>0")
             unlock()
             _login(js, wait, api, clipboard, login)
+            _password_change(js, wait, api, clipboard, login, unlock)
             result.set_result(True)
         except BaseException as exc:
             result.set_exception(exc)

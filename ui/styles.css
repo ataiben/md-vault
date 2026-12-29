@@ -1425,6 +1425,23 @@ dialog.modal-card::backdrop { background: rgba(0, 0, 0, .56); }
 .origin-pill { display: inline-flex; gap: 6px; color: var(--accent); background: var(--accent-soft); padding: 4px 8px; border-radius: 6px; }
 .origin-pill bdi { overflow-wrap: anywhere; }
 #origin-upgrade:not(:empty) { color: var(--warning); }
+.change-notice {
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  background: var(--accent-soft);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.change-badge { font-size: 12px; color: var(--warning); }
+[data-theme="light"] .change-badge { color: #92400e; }
+#btn-rotate { margin-left: auto; }
+#rotation-actions { display: grid; gap: 12px; }
+#rotation-actions .field-row { border-bottom: 0; padding: 4px 0; }
+#rotation-actions bdi { overflow-wrap: anywhere; }
+#rotation-actions .field-label { font-size: 13px; }
 #site-account-filter { margin: 8px 0; }
 .other-sites .browser-row input { flex: 1; min-width: 160px; }
 #pending-site {

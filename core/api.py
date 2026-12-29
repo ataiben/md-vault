@@ -921,6 +921,10 @@ class VaultApi:
     def _decrypt_single_field(self, entry: AccountEntry, field_key: str) -> str:
         assert self._crypto is not None and self._crypto.is_unlocked
         key = (field_key or "").strip()
+        if key == "pending_password":
+            if not entry.pending_password:
+                raise ValueError("没有待确认的新密码")
+            return self._crypto.decrypt_token(entry.pending_password, aad=build_field_aad(entry.id, key))
         if key == "password":
             return self._crypto.decrypt_if_needed(
                 entry.password, aad=build_field_aad(entry.id, "password")
@@ -1013,7 +1017,8 @@ class VaultApi:
             if entry is None:
                 return {"ok": False, "error": "未找到对应账号记录"}
             try:
-                decrypted = decrypt_entry_for_view(entry, self._crypto).model_dump()
+                decrypted = decrypt_entry_for_view(entry, self._crypto).model_dump(exclude={"pending_password"})
+                decrypted["has_pending_password"] = bool(entry.pending_password)
                 decrypted["two_fa_recovery"] = self._editor_two_fa(
                     decrypted["totp_secret"].strip(), decrypted["two_fa_recovery"].strip()
                 )
@@ -1147,6 +1152,45 @@ class VaultApi:
             return copy_res
         return {"ok": True, "remaining": res.get("remaining"), "period": res.get("period")}
 
+    def manage_password_change(self, entry_id: str, action: str, value: str = "") -> Dict[str, Any]:
+        """Keep both encrypted passwords until the user explicitly confirms the site change."""
+        with self._lock:
+            if self._doc is None or self._crypto is None:
+                return {"ok": False, "error": "密码库已锁定"}
+            candidate = self._doc.model_copy(deep=True)
+            entry = next((e for e in candidate.entries if e.id == entry_id), None)
+            if entry is None:
+                return {"ok": False, "error": "未找到对应账号"}
+            try:
+                if action == "stage":
+                    if entry.pending_password:
+                        raise ValueError("已有待确认的新密码，请先确认或放弃上一次修改")
+                    if not value or value == self._decrypt_single_field(entry, "password"):
+                        raise ValueError("新密码不能为空或与当前密码相同")
+                    entry.pending_password = self._crypto.encrypt_value(
+                        value, aad=build_field_aad(entry.id, "pending_password")
+                    )
+                elif action in ("confirm", "discard"):
+                    if not entry.pending_password:
+                        raise ValueError("没有待确认的新密码")
+                    if action == "confirm":
+                        plain = self._decrypt_single_field(entry, "pending_password")
+                        entry.password = self._crypto.encrypt_value(
+                            plain, aad=build_field_aad(entry.id, "password")
+                        )
+                        entry.password_changed_at = now_timestamp()
+                    entry.pending_password = ""
+                else:
+                    raise ValueError("未知的改密操作")
+                entry.updated_at = now_timestamp()
+                # A stale confirmation should never apply to a different pending password.
+                self._commit_doc_mutation(candidate)
+            except ExternalConflictError:
+                return {"ok": False, "error": "密码库已被外部修改，请先同步并核对待确认密码"}
+            except (OSError, ValueError, CryptoError) as exc:
+                return {"ok": False, "error": f"无法保存改密操作：{exc}"}
+            return self._serialize_unlocked_state()
+
     def save_entry(
         self,
         payload: Dict[str, Any],
@@ -1270,6 +1314,14 @@ class VaultApi:
                     plain_entry.password_changed_at = plain_entry.updated_at
 
             encrypted_entry = encrypt_entry_for_storage(plain_entry, self._crypto)
+            if previous and previous.pending_password:
+                if plain_entry.password == self._decrypt_single_field(previous, "password"):
+                    encrypted_entry.pending_password = previous.pending_password
+                elif (not payload.get("confirm_pending")
+                      or plain_entry.password != self._decrypt_single_field(previous, "pending_password")):
+                    return {"ok": False, "error": "请在「安全改密」中先确认或放弃待处理的新密码"}
+            elif payload.get("confirm_pending"):
+                return {"ok": False, "error": "待确认密码已变化，请重新打开账号并核对"}
             if existing_idx is not None and "private_fields" not in payload:
                 encrypted_entry.private_fields = candidate_doc.entries[existing_idx].private_fields
 

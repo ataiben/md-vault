@@ -57,7 +57,9 @@ def _exercise_generator(js, wait_for, api):
     generated = js("el('modal-pw-output').textContent")
     assert generated.isdigit()
     js("el('modal-footer').lastChild.click()")
+    wait_for("!el('modal-pw-output') && el('field-password').readOnly")
     assert js("el('field-password').value") == generated
+    assert api.reveal_entry_secret(entry_id, "pending_password")["value"] == generated
     assert js("el('field-password').type==='password' && !el('modal-pw-output')")
     assert api.get_entry_for_edit(entry_id)["entry"]["password"] == original
     js("el('btn-cancel-edit').click(); el('modal-footer').querySelector('.btn-danger-ghost').click()")

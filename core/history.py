@@ -15,6 +15,7 @@ FIELD_LABELS = {
     "tags": "标签", "username": "登录账号", "password": "登录密码",
     "password_changed_at": "密码变更时间", "phone": "手机", "recovery_email": "辅助邮箱",
     "login_via": "第三方登录", "expires_on": "凭据到期日",
+    "pending_password": "待确认密码",
     "url": "网址", "origins": "关联站点", "notes": "备注", "security_questions": "密保问答",
     "totp_secret": "动态码密钥", "two_fa_recovery": "恢复信息",
     "custom_fields": "自定义字段", "private_fields": "私密字段",

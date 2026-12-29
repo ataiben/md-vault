@@ -10,7 +10,7 @@ from core.models import AccountEntry, VaultDocument, now_timestamp
 from core.storage import ExternalConflictError
 
 ConflictMode = Union[str, Dict[str, Any]]
-_SECRET_KEYS = {"password", "totp_secret", "two_fa_recovery", "security_questions", "private_fields"}
+_SECRET_KEYS = {"password", "pending_password", "totp_secret", "two_fa_recovery", "security_questions", "private_fields"}
 
 
 class FieldConflict(ExternalConflictError):
@@ -85,7 +85,17 @@ def merge_entries(
             result.append(l.model_copy(deep=True))
             continue
         merged = l.model_copy(deep=True)
+        # A concurrent confirmation and a rejection must never be silently combined.
+        rotating = any(e.pending_password for e in (before, ours, theirs))
+        if rotating:
+            pairs = [(e.password, e.pending_password) for e in (before, ours, theirs)]
+            if use_remote(l, "password", "登录密码与待确认密码", *pairs):
+                merged.password = r.password
+                merged.pending_password = r.pending_password
+                merged.password_changed_at = r.password_changed_at
         for key, label in FIELD_LABELS.items():
+            if rotating and key in ("password", "pending_password", "password_changed_at"):
+                continue
             a, x, y = (getattr(e, key) for e in (before, ours, theirs))
             if key in ("tags", "origins"):
                 removed = (set(a) - set(x)) | (set(a) - set(y))

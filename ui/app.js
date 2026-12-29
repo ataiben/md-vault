@@ -425,6 +425,7 @@
     state.editorSession = null;
     $("editor-status").textContent = "";
     $("field-password").value = "";
+    $("editor-pending").textContent = "";
     $("field-2fa").value = "";
     $("login-options").replaceChildren();
     $("field-private-notes").value = "";
@@ -1801,6 +1802,7 @@
   function getFilteredEntries() {
     const terms = searchTerms(state.searchQuery);
     const entries = state.entries.filter((entry) => {
+      if (state.filterType === "pending" && !entry.has_pending_password) return false;
       if (state.filterType === "expiry" && !needsReminder(entry)) return false;
       if (state.filterType === "favorite" && !entry.favorite) return false;
       if (state.filterType === "category" && entry.category !== state.filterCategory) return false;
@@ -1842,6 +1844,10 @@
   }
 
   function renderSidebar() {
+    const pending = state.entries.filter(entry => entry.has_pending_password).length;
+    $("count-pending").textContent = pending;
+    $("nav-pending").classList.toggle("hidden", !pending);
+    if (!pending && state.filterType === "pending") state.filterType = "all";
     $("count-all").textContent = state.entries.length;
     $("count-fav").textContent = state.entries.filter((e) => e.favorite).length;
     const due = state.entries.filter(needsReminder);
@@ -1958,6 +1964,7 @@
     let label = "全部账号";
     if (state.filterType === "favorite") label = "⭐ 星标常用";
     if (state.filterType === "expiry") label = "到期提醒";
+    if (state.filterType === "pending") label = "待确认改密";
     if (state.filterType === "health") label = "🛡 安全体检 · 全部账号";
     if (state.filterType === "category") label = `📁 ${state.filterCategory}`;
     if (state.filterTag) label += ` · #${state.filterTag}`;
@@ -2003,6 +2010,7 @@
             ${entry.favorite ? '<span class="card-star">⭐</span>' : ""}
           </div>
           <div class="card-username">${escapeHtml(entry.username || entry.platform || entry.category)}</div>
+          ${entry.has_pending_password ? '<span class="change-badge">待确认改密</span>' : ""}
           ${expiryStatus(entry)}
           ${tagsHtml ? `<div class="card-tags">${tagsHtml}</div>` : ""}
         </div>
@@ -2034,6 +2042,7 @@
       }
     }
     openEditor(res.entry, isDuplicate, focusFieldId);
+    state.editorSession.returnHealth = state.filterType === "health" && focusFieldId === "field-2fa";
     if (suggestedUrl) {
       state.editorSession.returnSite = suggestedUrl;
       markEditorChanged();
@@ -2150,7 +2159,7 @@
                 <div class="field-ops">
                   <button type="button" class="btn btn-ghost btn-xs btn-health-edit" data-id="${escapeHtml(
                     it.id
-                  )}">补充 2FA</button>
+                  )}" data-topic="2fa">补充 2FA</button>
                 </div>
               </div>`
             )
@@ -2274,7 +2283,11 @@
       btn.addEventListener("click", async () => {
         const targetId = btn.getAttribute("data-id");
         state.selectedId = targetId;
-        await openEditorById(targetId, false);
+        if (btn.dataset.topic === "2fa") {
+          await openEditorById(targetId, false, "field-2fa");
+        } else {
+          openPasswordChange(state.entries.find(e => e.id === targetId));
+        }
       });
     });
   }
@@ -2538,9 +2551,12 @@
       </div>
 
       ${tagsRowHtml}
+      ${entry.has_pending_password ? `<div class="change-notice">已加密暂存新密码。网站改密成功后，请确认替换登录密码。</div>` : ""}
 
       <div class="info-panel">
-        <div class="info-panel-header"><span>🔑 登录凭据与绑定信息</span></div>
+        <div class="info-panel-header"><span>🔑 登录凭据与绑定信息</span>
+          <button type="button" class="link-btn" id="btn-rotate">${entry.has_pending_password ? "继续改密" : "安全改密"}</button>
+        </div>
         ${
           entry.username
             ? `<div class="field-row">
@@ -2674,6 +2690,7 @@
     $("btn-detail-edit").addEventListener("click", () => openEditorById(entry.id, false));
     $("btn-detail-delete").addEventListener("click", () => confirmDeleteEntry(entry));
     $("btn-detail-history").addEventListener("click", () => openBackupHistoryModal(entry.id));
+    $("btn-rotate").addEventListener("click", () => openPasswordChange(entry));
     $("view-provider")?.addEventListener("click", () => {
       state.selectedContact = providerKey(entry.login_via);
       openBindings();
@@ -2920,7 +2937,7 @@
     $("entry-editor").inert = saving;
     $("btn-save-entry").disabled = saving;
     $("btn-cancel-edit").disabled = saving;
-    $("btn-save-entry").textContent = saving ? "正在保存…" : "保存账号";
+    $("btn-save-entry").textContent = saving ? "正在保存…" : editor.confirmPending ? "确认改密并保存" : "保存账号";
   }
 
   function finishEditing() {
@@ -2953,7 +2970,9 @@
     });
     openModal({
       title: allowSave ? "离开前保存修改？" : "放弃本次修改？",
-      bodyHtml: '<p id="unsaved-editor">当前账号有未保存的修改。放弃后，这些修改将无法恢复。</p>',
+      bodyHtml: editor.confirmPending
+        ? '<p id="unsaved-editor">新密码已加密暂存。放弃编辑只会丢弃表单中的其他修改，稍后可从「待确认改密」继续。</p>'
+        : '<p id="unsaved-editor">当前账号有未保存的修改。放弃后，这些修改将无法恢复。</p>',
       footerButtons: buttons,
     });
     $("modal-footer").firstChild.focus();
@@ -3062,6 +3081,10 @@
     $("field-tags").value = hasSource ? (entry.tags || []).join(", ") : state.filterTag || "";
     $("field-username").value = hasSource ? entry.username || "" : "";
     $("field-password").value = hasSource ? entry.password || "" : "";
+    const pending = isEdit && entry.has_pending_password;
+    $("field-password").readOnly = $("btn-inline-gen-pwd").disabled = !!pending;
+    $("editor-pending").classList.toggle("hidden", !pending);
+    $("editor-pending").textContent = pending ? "此账号有待确认密码。可编辑其他信息，请回到账号详情继续改密。" : "";
     showPassword($("field-password"), false);
     $("field-phone").value = hasSource ? entry.phone || "" : "";
     $("field-recovery-email").value = hasSource ? entry.recovery_email || "" : "";
@@ -3213,6 +3236,7 @@
       tags: $("field-tags").value,
       username: $("field-username").value.trim(),
       password: $("field-password").value,
+      confirm_pending: Boolean(editor.confirmPending),
       totp_secret: "",
       phone: $("field-phone").value.trim(),
       recovery_email: $("field-recovery-email").value.trim(),
@@ -3259,12 +3283,24 @@
       showToast(adjusted ? verb + "，已调整筛选以显示该账号" : verb, "success", "save");
       $("account-list").querySelector(".active")?.scrollIntoView({ block: "nearest" });
       if (afterSave) afterSave();
+      else if (editor.returnHealth) selectFilter("health");
       else if (editor.returnSite && saved && matchesSite(saved, editor.returnSite)) {
         rememberEntry(saved);
         openQuickSearch(editor.returnSite);
       }
     };
 
+    if (editor.confirmPending) {
+      openModal({
+        title: "网站改密成功了吗？",
+        bodyHtml: "<p>确认后将使用暂存的新密码，原密码可在账号历史中找回。</p>",
+        footerButtons: [
+          { label: "继续编辑", onClick: closeModal },
+          { label: "已完成改密，保存账号", className: "btn-primary", onClick: () => { closeModal(); doSave(); } },
+        ],
+      });
+      return;
+    }
     await doSave();
   }
 
@@ -3408,15 +3444,66 @@
   }
 
   // ==================== PASSWORD GENERATOR & SETTINGS MODALS ====================
-  function openPasswordGenerator() {
+  function openPasswordChange(entry) {
+    if (!entry.has_pending_password) return openPasswordGenerator(entry);
+    let busy = false;
+    function show(discard = false) {
+      openModal({
+        title: discard ? "放弃待确认的新密码？" : "安全改密 · " + entry.title,
+        bodyHtml: discard ? `<p>将移除「${escapeHtml(entry.title)}」的暂存密码，保留原登录密码。请先确认网站仍使用原密码。已有历史快照不变。</p>` : `
+          <div class="change-notice">新密码已加密暂存。请先去网站改密，成功后再确认替换。</div>
+          <div id="rotation-actions">
+            <div class="field-label">${escapeHtml([entry.platform, entry.username].filter(Boolean).join(" · "))}</div>
+            ${entry.url ? `<button type="button" class="url-inline-link" id="rotation-open"><bdi>${escapeHtml(entry.url)}</bdi> ↗</button>` : ""}
+            ${entry.has_password ? '<div class="field-row"><span>原登录密码</span><button type="button" class="btn btn-ghost btn-sm" data-rotate="password">复制原密码</button></div>' : ""}
+            <div class="field-row"><span>待确认的新密码</span><button type="button" class="btn btn-ghost btn-sm" data-rotate="pending_password">复制新密码</button></div>
+          </div>`,
+        footerButtons: discard ? [
+          { label: "返回", onClick: () => show() },
+          { label: "确认放弃", className: "btn-danger-ghost", onClick: () => commit("discard") },
+        ] : [
+          { label: "稍后处理", onClick: closeModal },
+          { label: "放弃改密", className: "btn-danger-ghost", onClick: () => show(true) },
+          { label: "网站已改密，确认替换", className: "btn-primary", onClick: () => commit("confirm") },
+        ],
+      });
+      $("rotation-open")?.addEventListener("click", async () => {
+        const res = await api().open_external_url(entry.url);
+        if (!res.ok) showToast(res.error, "error");
+      });
+      document.querySelectorAll("[data-rotate]").forEach(btn => btn.onclick = async () => {
+        const res = await sessionResult(api().copy_entry_secret(entry.id, btn.dataset.rotate, 30));
+        if (res && btn.isConnected) showToast(res.ok ? "已复制，30 秒后自动清空" : res.error, res.ok ? "success" : "error", "copy");
+      });
+    }
+    async function commit(action) {
+      if (busy) return;
+      busy = true;
+      const message = action === "confirm" ? "登录密码已更新" : "已放弃新密码，原密码未变";
+      const result = await workspaceResult(api().manage_password_change(entry.id, action), message);
+      busy = false;
+      if (!result) return;
+      if (!result.ok) return showToast(result.error, "error");
+      closeModal();
+      syncVaultData(result);
+      renderWorkspace();
+      showToast(message, "success");
+    }
+    show();
+  }
+
+  function openPasswordGenerator(target = null) {
     const editor = state.editorSession;
+    if (editor && $("field-id").value) target = state.entries.find(e => e.id === $("field-id").value);
+    if (target?.has_pending_password) return showToast("请先在账号详情里确认或放弃上一次修改。", "info");
     if (editor?.saving) return;
     const field = $("field-password");
     const length = editor ? 18 : 20;
     const buttons = [
       { label: "关闭", onClick: closeModal },
       { label: "重新生成", onClick: refresh },
-      { label: "复制密码", className: editor ? "btn-ghost" : "btn-primary", onClick: async () => {
+      { label: target ? "暂存并复制" : "复制密码", className: editor ? "btn-ghost" : "btn-primary", onClick: async () => {
+        if (target) return stage(true);
         const result = await sessionResult(api().copy_to_clipboard(output.textContent, 30, true));
         if (!result || !output.isConnected) return;
         if (!result.ok) return showToast(result.error, "error");
@@ -3424,10 +3511,11 @@
       } },
     ];
     if (editor) buttons.push({
-      label: field.value ? "替换当前密码" : "填入登录密码",
+      label: target ? "暂存并填入" : field.value ? "替换当前密码" : "填入登录密码",
       className: "btn-primary",
       onClick: () => {
         if (state.editorSession !== editor) return;
+        if (target) return stage(false);
         field.value = output.textContent;
         showPassword(field, false);
         markEditorChanged();
@@ -3438,9 +3526,11 @@
     });
 
     openModal({
-      title: "密码生成器",
+      title: target ? "安全改密 · " + target.title : "密码生成器",
       wide: true,
       bodyHtml: `
+        ${target ? `<div class="change-notice">先加密暂存新密码，再去网站修改。确认前保留原密码。锁库或重启后可从「待确认改密」继续。
+          ${state.vaultVersion < 4 ? "<br>" + formatUpgradeHint : ""}</div>` : ""}
         <div class="pw-preview-box selectable" id="modal-pw-output" dir="ltr"></div>
         <div class="form-group">
           <label for="modal-pw-len">密码长度　<strong id="modal-pw-len-label">${length}</strong> 位</label>
@@ -3461,6 +3551,40 @@
     const note = $("pwgen-note");
     const controls = Array.from($("modal-footer").children).slice(1);
     let request = 0;
+
+    async function stage(copy) {
+      const proposed = output.textContent;
+      const inputs = [...$("modal-body").querySelectorAll("input"), ...controls];
+      inputs.forEach(control => { control.disabled = true; });
+      const result = await workspaceResult(api().manage_password_change(target.id, "stage", proposed), "新密码已加密暂存");
+      if (!result) return;
+      if (!result.ok) {
+        inputs.forEach(control => { control.disabled = false; });
+        note.className = "failed";
+        note.textContent = result.error;
+        return;
+      }
+      syncVaultData(result);
+      renderWorkspace();
+      closeModal();
+      if (editor) {
+        editor.confirmPending = true;
+        field.value = proposed;
+        field.readOnly = $("btn-inline-gen-pwd").disabled = true;
+        $("editor-pending").textContent = "新密码已加密暂存。请先完成网站改密，再确认保存。取消编辑后仍可从「待确认改密」继续。";
+        $("editor-pending").classList.remove("hidden");
+        showPassword(field, false);
+        markEditorChanged();
+        setEditorSaving(false);
+        field.focus();
+      } else {
+        openPasswordChange(state.entries.find(e => e.id === target.id));
+      }
+      if (!copy) return;
+      const copied = await sessionResult(api().copy_entry_secret(target.id, "pending_password", 30));
+      if (copied) showToast(copied.ok ? "新密码已暂存并复制，30 秒后清空剪贴板" : "已暂存，复制失败 · " + copied.error,
+        copied.ok ? "success" : "error", "copy");
+    }
 
     async function refresh() {
       const current = ++request;
@@ -4063,7 +4187,7 @@
         <div class="ie-section-card" style="margin-bottom:0">
           <div class="ie-section-title">📤 导出当前密码库备份</div>
           <p style="font-size:12.5px;color:var(--text-secondary);line-height:1.55;margin-bottom:10px">
-            完整备份请使用加密 Markdown。<strong>明文 CSV 包含密码、动态码密钥、恢复码、密保答案和全部私密字段</strong>。导出需再次验证主密码。为保留原始内容未转义公式，请勿直接用表格软件打开。
+            待确认密码仅随加密 Markdown 备份保存，不导出到 CSV。<strong>明文 CSV 包含密码、动态码密钥、恢复码、密保答案和全部私密字段</strong>。导出需再次验证主密码。为保留原始内容未转义公式，请勿直接用表格软件打开。
           </p>
           <div style="margin-bottom:12px">
             <button type="button" class="btn btn-ghost btn-sm" id="btn-ie-export-md">🔒 导出加密 Markdown 备份 (.md)</button>
@@ -4514,7 +4638,7 @@
 
     $("btn-new-entry").addEventListener("click", () => beforeLeavingEditor(() => openEditor()));
     $("btn-empty-new").addEventListener("click", () => openEditor(null));
-    $("btn-open-pwgen").addEventListener("click", openPasswordGenerator);
+    $("btn-open-pwgen").addEventListener("click", () => openPasswordGenerator());
 
     if ($("btn-sidebar-settings")) {
       $("btn-sidebar-settings").addEventListener("click", (ev) => {
@@ -4588,6 +4712,7 @@
       const type = li.getAttribute("data-filter-type");
       li.addEventListener("click", () => beforeLeavingEditor(() => {
         state.mode = "view";
+        if (type === "pending") clearSearch();
         selectFilter(type);
       }));
     });
@@ -4696,7 +4821,7 @@
       }
     });
 
-    $("btn-inline-gen-pwd").addEventListener("click", openPasswordGenerator);
+    $("btn-inline-gen-pwd").addEventListener("click", () => openPasswordGenerator());
 
     $("field-2fa").addEventListener("input", updateEditorTotpPreview);
     $("field-2fa").addEventListener("paste", (event) => {

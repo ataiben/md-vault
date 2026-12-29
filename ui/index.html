@@ -156,6 +156,10 @@
                 <span class="nav-label">📅 到期提醒</span>
                 <span class="nav-count" id="count-expiry">0</span>
               </li>
+              <li class="nav-item hidden" id="nav-pending" data-filter-type="pending">
+                <span class="nav-label">🔑 待确认改密</span>
+                <span class="nav-count warn" id="count-pending">0</span>
+              </li>
               <li class="nav-item" data-filter-type="health">
                 <span class="nav-label">🛡 安全体检</span>
                 <span class="nav-count hidden" id="count-health">0</span>
@@ -352,6 +356,8 @@
                 </div>
               </div>
             </div>
+
+            <div id="editor-pending" class="change-notice hidden" role="status"></div>
 
             <div class="form-grid-3">
               <div class="form-group">

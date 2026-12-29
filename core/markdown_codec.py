@@ -111,7 +111,7 @@ def _anchor_slug(category: str) -> str:
 
 def upgrade_header(doc: VaultDocument, crypto: CryptoEngine) -> bool:
     """A distinct verifier keeps incompatible clients from rewriting new fields."""
-    if any(e.origins for e in doc.entries):
+    if any(e.origins or e.pending_password for e in doc.entries):
         version, marker = 4, ACCOUNT_VERIFIER
     elif any(e.private_fields for e in doc.entries):
         version, marker = 3, PRIVATE_VERIFIER
@@ -146,6 +146,14 @@ def seal_document_entries(
             )
             entry.password = sealed
             modified = modified or changed
+
+        if entry.pending_password and not is_v2_encrypted_token(entry.pending_password):
+            if entry.pending_password.startswith("ENC["):
+                raise CryptoError(f"条目 {entry.id} 的待确认密码密文格式无效")
+            entry.pending_password = crypto.encrypt_value(
+                entry.pending_password, aad=build_field_aad(entry.id, "pending_password")
+            )
+            modified = True
 
         if entry.totp_secret:
             sealed, changed = crypto.seal_if_plaintext(
@@ -215,6 +223,10 @@ def decrypt_entry_for_view(entry: AccountEntry, crypto: CryptoEngine) -> Account
     copy_entry.password = crypto.decrypt_if_needed(
         copy_entry.password, aad=build_field_aad(eid, "password")
     )
+    if entry.pending_password:
+        copy_entry.pending_password = crypto.decrypt_token(
+            entry.pending_password, aad=build_field_aad(eid, "pending_password")
+        )
     copy_entry.totp_secret = crypto.decrypt_if_needed(
         copy_entry.totp_secret, aad=build_field_aad(eid, "totp_secret")
     )
@@ -263,6 +275,7 @@ def redact_entry_for_list(
         "username": entry.username,
         "password": "",
         "has_password": bool(entry.password and entry.password.strip()),
+        "has_pending_password": bool(entry.pending_password),
         "phone": entry.phone,
         "recovery_email": entry.recovery_email,
         "login_via": entry.login_via,
@@ -317,6 +330,10 @@ def encrypt_entry_for_storage(entry: AccountEntry, crypto: CryptoEngine) -> Acco
     twofa_plain = _unwrap_if_already_encrypted(stored.two_fa_recovery, crypto, twofa_aad)
 
     stored.password = crypto.encrypt_value(pwd_plain, aad=pwd_aad) if pwd_plain else ""
+    if stored.pending_password:
+        stored.pending_password = crypto.encrypt_value(
+            stored.pending_password, aad=build_field_aad(eid, "pending_password")
+        )
     stored.totp_secret = crypto.encrypt_value(totp_plain, aad=totp_aad) if totp_plain else ""
     stored.two_fa_recovery = (
         crypto.encrypt_value(twofa_plain, aad=twofa_aad) if twofa_plain else ""
@@ -440,8 +457,12 @@ def dumps_vault(doc: VaultDocument) -> str:
                 lines.append(f"- **更新日期**: {entry.updated_at or now_timestamp()}")
                 lines.append("")
 
-                if entry.origins:
+                if entry.origins or entry.pending_password:
                     lines.append("#### MD-Vault · 账号管理")
+                    if entry.pending_password:
+                        if not is_v2_encrypted_token(entry.pending_password):
+                            raise ValueError(f"条目 {entry.id} 的待确认密码尚未加密，已中止写入")
+                        lines.append(f"- **待确认密码**: {_wrap_inline_code(entry.pending_password)}")
                     for origin in validate_origins(entry.origins):
                         lines.append(f"- **关联站点**: {_wrap_inline_code(origin)}")
                     lines.append("")
@@ -662,6 +683,10 @@ def loads_vault(markdown_text: str) -> VaultDocument:
             if current_sub == "management":
                 if key == "关联站点":
                     current_entry.origins.extend(validate_origins([_strip_single_backticks(raw_val)]))
+                elif key == "待确认密码":
+                    if current_entry.pending_password:
+                        raise ValueError(f"条目 {current_entry.id} 的待确认密码重复")
+                    current_entry.pending_password = _strip_single_backticks(raw_val)
                 else:
                     raise ValueError(f"未知的账号管理字段：{key}，请检查文件或升级客户端")
             elif current_sub == "security":
