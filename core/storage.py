@@ -47,25 +47,39 @@ class VaultStorage:
             self._last_written_hash = self._compute_file_hash(self._vault_path)
 
     def _read_prefs(self) -> dict:
-        if self._prefs_path.exists():
-            try:
-                data = json.loads(self._prefs_path.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    return data
-            except Exception:
-                pass
-        return {}
+        self.prefs_error = ""
+        try:
+            data = json.loads(self._prefs_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("偏好文件的内容应为对象")
+            return data
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            self.prefs_error = f"无法读取 .vault_prefs.json，请先检查或修复偏好文件。{exc}"
+            return {}
 
     def _write_prefs(self, updates: dict) -> None:
+        merged = self._read_prefs()
+        if self.prefs_error:
+            raise OSError(self.prefs_error)
+        merged.update(updates)
+        tmp = None
         try:
-            merged = self._read_prefs()
-            merged.update(updates)
-            self._prefs_path.write_text(
-                json.dumps(merged, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-        except Exception:
-            pass
+            # One replace keeps related choices together even if the write fails.
+            with tempfile.NamedTemporaryFile(
+                dir=self._project_root, prefix=".prefs-", delete=False, mode="w", encoding="utf-8"
+            ) as output:
+                tmp = Path(output.name)
+                json.dump(merged, output, ensure_ascii=False, indent=2)
+                output.flush()
+                os.fsync(output.fileno())
+            tmp.replace(self._prefs_path)
+        except OSError as exc:
+            raise OSError(f"无法保存 .vault_prefs.json，请检查写入权限和磁盘空间。{exc}") from exc
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
     def _load_saved_vault_path(self) -> Path:
         saved = self._read_prefs().get("vault_path", "")
@@ -126,16 +140,15 @@ class VaultStorage:
             val = DEFAULT_AUTO_LOCK_MINUTES
         return max(0, min(1440, val))
 
-    def set_auto_lock_minutes(self, minutes: int) -> None:
-        val = max(0, min(1440, int(minutes)))
-        self._write_prefs({"auto_lock_minutes": val})
+    def set_auto_lock(self, minutes: int, lock_on_minimize: bool) -> None:
+        self._write_prefs({
+            "auto_lock_minutes": max(0, min(1440, int(minutes))),
+            "lock_on_minimize": bool(lock_on_minimize),
+        })
 
     @property
     def lock_on_minimize(self) -> bool:
         return bool(self._read_prefs().get("lock_on_minimize", False))
-
-    def set_lock_on_minimize(self, enabled: bool) -> None:
-        self._write_prefs({"lock_on_minimize": bool(enabled)})
 
     @property
     def vault_path(self) -> Path:

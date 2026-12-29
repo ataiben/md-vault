@@ -244,6 +244,37 @@
     }
   }
 
+  async function copyTotp(entry, stillSelected) {
+    const session = state.vaultSession;
+    const valid = () => session === state.vaultSession && !state.lockingInProgress && stillSelected();
+    const res = await api().copy_entry_totp(entry.id, 30, true);
+    if (!res.expiring || !valid()) return res;
+    const dialog = $("code-dialog");
+    dialog.returnValue = "";
+    const choice = await new Promise(resolve => {
+      const tick = () => {
+        const ms = res.expires_at * 1000 - Date.now();
+        if (!valid() || ms < -3000 || ms > 5000) return dialog.close("cancel");
+        if (ms <= 0) return dialog.close("next");
+        $("code-wait").textContent = `还剩 ${Math.ceil(ms / 1000)} 秒。刷新后将自动复制下一组，也可以立即复制当前动态码。`;
+      };
+      const timer = setInterval(tick, 150);
+      // Hidden WebViews can defer the dialog close event until the next visible frame.
+      dialog.showModal();
+      const observer = new MutationObserver(() => {
+        if (dialog.open) return;
+        observer.disconnect();
+        clearInterval(timer);
+        resolve(dialog.returnValue);
+      });
+      observer.observe(dialog, { attributes: true, attributeFilter: ["open"] });
+      tick();
+    });
+    checkIdleAutoLock();
+    if (!valid() || !["next", "now"].includes(choice)) return { cancelled: true };
+    return api().copy_entry_totp(entry.id, 30);
+  }
+
   async function importTotpQr(image = null) {
     const input = $("field-2fa");
     const original = input.value;
@@ -452,6 +483,7 @@
     if (state.lockingInProgress) return;
     state.lockingInProgress = true;
     try {
+      $("code-dialog").close("cancel");
       $("close-dialog").close();
       closeModal();
       closeSettingsPopover();
@@ -663,6 +695,7 @@
         showToast(registration.error, "error");
       }
       if (status.close_error) showToast(status.close_error, "error");
+      if (status.prefs_error) showToast(status.prefs_error, "error");
       if (!knownAction) showToast("关闭行为设置无效，本次将询问如何关闭窗口", "error");
       if (status.exists && status.quick_unlock?.automatic) await unlockWithDevice();
       renderUpdateIndicators();
@@ -675,6 +708,7 @@
   }
 
   function clearVaultView() {
+    clearPendingSite();
     state.vaultSession++;
     $("toast-container").replaceChildren();
     $("app-workspace").classList.add("hidden");
@@ -797,7 +831,11 @@
     state.mode = "view";
     stopTotpTimer();
     renderWorkspace();
-    if (state.globalSearchActive) {
+    if (pendingSite) {
+      const { origin, until } = pendingSite;
+      clearPendingSite();
+      if (Date.now() < until) openQuickSearch(origin);
+    } else if (state.globalSearchActive) {
       $("toast-container").querySelector('[data-group="unlock-hint"]')?.remove();
       openQuickSearch();
     }
@@ -902,6 +940,7 @@
   }
 
   window.onWindowCloseRequested = function () {
+    $("code-dialog").close("cancel");
     const dialog = $("close-dialog");
     if (dialog.open || state.closing) return;
     if (state.closeAction !== "ask") return chooseWindowAction(state.closeAction, false);
@@ -1128,6 +1167,8 @@
   }
 
   window.onWindowHidden = function (minimized) {
+    clearPendingSite();
+    $("code-dialog").close("cancel");
     $("close-dialog").close();
     closeSettingsPopover();
     const dismissSearch = $("quick-query") && (!minimized || state.globalSearchActive);
@@ -1139,6 +1180,7 @@
   };
 
   window.onGlobalSearch = function () {
+    clearPendingSite();
     checkIdleAutoLock();
     if (state.lockingInProgress || $("close-dialog").open || (!$("modal-overlay").classList.contains("hidden") && !$("quick-query"))) {
       finishGlobalSearch(false);
@@ -1172,9 +1214,28 @@
     }
   }
 
+  let pendingSite = null;
+  function clearPendingSite() {
+    if (!pendingSite) return;
+    clearTimeout(pendingSite.timer);
+    pendingSite = null;
+    $("pending-site").classList.add("hidden");
+    $("pending-site").querySelector("bdi").textContent = "";
+  }
+
   window.onBrowserSearch = function (origin) {
     checkIdleAutoLock();
-    if (!isWorkspaceUnlocked() || state.lockingInProgress || $("close-dialog").open) return false;
+    if (state.lockingInProgress || $("close-dialog").open || $("code-dialog").open) return false;
+    if (!isWorkspaceUnlocked()) {
+      if ($("unlock-form").classList.contains("hidden") || !$("modal-overlay").classList.contains("hidden")) return false;
+      if (state.globalSearchActive) finishGlobalSearch(false);
+      clearPendingSite();
+      pendingSite = { origin, until: Date.now() + 60000, timer: setTimeout(clearPendingSite, 60000) };
+      $("pending-site").querySelector("bdi").textContent = origin;
+      $("pending-site").classList.remove("hidden");
+      $("unlock-password").focus();
+      return true;
+    }
     if (!$("modal-overlay").classList.contains("hidden")) {
       const current = document.querySelector("#site-origin bdi");
       if (!current) return false;
@@ -1249,7 +1310,7 @@
     const actions = [
       { key: "U", label: "复制账号", unavailable: "此记录未填写账号", available: e => e.username, run: e => api().copy_to_clipboard(e.username, 30, true) },
       { key: "Enter", label: "复制密码", unavailable: "此记录未保存密码", available: e => e.has_password, run: e => api().copy_entry_secret(e.id, "password", 30) },
-      { key: "T", label: "复制动态码", unavailable: "此记录未配置动态码", available: e => e.has_totp, run: e => api().copy_entry_totp(e.id, 30) },
+      { key: "T", label: "复制动态码", unavailable: "此记录未配置动态码", available: e => e.has_totp, run: e => copyTotp(e, () => input.isConnected && matches[active]?.id === e.id) },
       { key: "O", label: "打开网站", unavailable: "此记录未填写登录网址", available: e => e.url, run: e => api().open_external_url(e.url) },
     ];
     openModal({
@@ -1323,7 +1384,7 @@
       resetFeedback();
       try {
         const result = await action.run(entry);
-        if (!input.isConnected) return;
+        if (!input.isConnected || result.cancelled) return;
         if (!result.ok) throw new Error(result.error);
         rememberEntry(entry);
         if (singleUse) {
@@ -2552,11 +2613,11 @@
         if (copying) return;
         copying = true;
         try {
-          const pending = isCode ? api().copy_entry_totp(entry.id, 30)
+          const pending = isCode ? copyTotp(entry, () => btn.isConnected && state.selectedId === entry.id)
             : field ? api().copy_entry_secret(entry.id, field, 30)
             : api().copy_to_clipboard(btn.dataset.copy, sensitive ? 30 : 0, sensitive);
           const result = await sessionResult(pending);
-          if (!result || !btn.isConnected) return;
+          if (!result || !btn.isConnected || result.cancelled) return;
           if (!result.ok) throw new Error(result.error);
           rememberEntry(entry);
           resetCopy?.();
@@ -3975,8 +4036,14 @@
       const chk = $("chk-auto-update-pref");
       if (chk) {
         chk.addEventListener("change", async () => {
-          state.autoCheckUpdates = chk.checked;
-          await api().set_auto_check_updates(chk.checked);
+          chk.disabled = true;
+          const saved = await api().set_auto_check_updates(chk.checked);
+          chk.disabled = false;
+          if (!saved.ok) {
+            chk.checked = state.autoCheckUpdates;
+            return showToast(saved.error, "error");
+          }
+          state.autoCheckUpdates = saved.auto_check_updates;
           showToast(
             chk.checked ? "已开启启动自动检查更新" : "已关闭启动自动检查更新",
             "info"
@@ -4131,6 +4198,11 @@
       const input = $(btn.dataset.target);
       showPassword(input, false);
       btn.addEventListener("click", () => showPassword(input, input.type === "password"));
+    });
+
+    $("cancel-site").addEventListener("click", () => {
+      clearPendingSite();
+      $("unlock-password").focus();
     });
 
     // Auth file chooser actions
@@ -4496,6 +4568,9 @@
     }
     $("modal-card").addEventListener("keydown", cycleDialogFocus);
     $("close-dialog").addEventListener("keydown", cycleDialogFocus);
+    $("code-dialog").addEventListener("keydown", cycleDialogFocus);
+    $("code-now").addEventListener("click", () => $("code-dialog").close("now"));
+    $("code-cancel").addEventListener("click", () => $("code-dialog").close("cancel"));
     $("btn-modal-close").addEventListener("click", () => closeModal());
     $("modal-overlay").addEventListener("click", (ev) => {
       if (ev.target === $("modal-overlay")) closeModal();
@@ -4505,6 +4580,10 @@
     document.addEventListener("keydown", (ev) => {
       if (ev.isComposing) return;
       const isAppVisible = !$("app-workspace").classList.contains("hidden");
+      if ($("code-dialog").open) {
+        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "l") $("btn-lock-vault").click();
+        return;
+      }
       if ($("close-dialog").open) {
         if (ev.key === "Escape") {
           ev.preventDefault();
@@ -4516,6 +4595,10 @@
         return;
       }
       if (ev.key === "Escape") {
+        if (!isAppVisible && pendingSite) {
+          clearPendingSite();
+          return;
+        }
         if (!isAppVisible && state.globalSearchActive) {
           $("unlock-password").value = "";
           showPassword($("unlock-password"), false);
@@ -4587,6 +4670,8 @@
       }
     }, 5000);
   }
+
+  window.onClipboardClearFailed = () => showToast("剪贴板正被占用，请手动清除刚复制的内容。", "error");
 
   // Backend auto-lock hook (e.g. native OS window minimized event)
   window.onBackendAutoLocked = (reason) => lockWorkspaceWithReason(reason, true);

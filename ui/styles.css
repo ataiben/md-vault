@@ -1404,14 +1404,27 @@ textarea {
   max-width: 540px;
 }
 
-#close-dialog {
+dialog.modal-card {
   margin: auto;
   color: var(--text-primary);
   font-size: 13px;
   line-height: 1.7;
 }
-#close-dialog:not([open]) { display: none; }
-#close-dialog::backdrop { background: rgba(0, 0, 0, .56); }
+dialog.modal-card:not([open]) { display: none; }
+dialog.modal-card::backdrop { background: rgba(0, 0, 0, .56); }
+#pending-site {
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  margin-bottom: 12px;
+}
+#pending-site bdi { overflow-wrap: anywhere; font-weight: 600; }
+#pending-site button { flex-shrink: 0; }
 #close-cancel { margin-right: auto; }
 #close-hint { white-space: pre-line; }
 #close-security:not(:empty) { margin-top: 7px; color: var(--text-secondary); }

@@ -198,7 +198,10 @@ def test_desktop_workflow(tmp_path: Path):
             assert window.events.loaded.wait(20)
             js("window.el = id => document.getElementById(id); void 0")
             wait_for("el('quick-key').textContent.length > 0")
-            assert not js("window.onBrowserSearch('https://site.test')")
+            assert js("window.onBrowserSearch('https://site.test')")
+            assert js("!el('quick-query') && el('pending-site').textContent.includes('site.test')")
+            js("el('cancel-site').click()")
+            assert js("el('pending-site').classList.contains('hidden') && !el('pending-site').querySelector('bdi').textContent")
             js("document.querySelector('[data-target=unlock-password]').click()")
             assert js("el('unlock-password').type==='text'")
             js("el('unlock-password').value='incorrect'; el('unlock-form').requestSubmit()")
@@ -371,7 +374,7 @@ def test_desktop_workflow(tmp_path: Path):
             assert js("!el('quick-query') && el('detail-view').textContent.includes('CSV demo')")
             js("el('btn-detail-edit').click()")
             wait_for("!el('entry-editor').classList.contains('hidden')")
-            uri = "otpauth://totp/Temporary?secret=" + base64.b32encode(secrets.token_bytes(20)).decode()
+            uri = "otpauth://totp/Temporary?period=10&secret=" + base64.b32encode(secrets.token_bytes(20)).decode()
             barcode = zxingcpp.create_barcode(uri, zxingcpp.BarcodeFormat.QRCode)
             image_path = tmp_path / "authentication.png"
             Image.fromarray(zxingcpp.write_barcode_to_image(barcode)).save(image_path)
@@ -391,10 +394,21 @@ def test_desktop_workflow(tmp_path: Path):
             wait_for("el('recovery-count')?.textContent.includes('1 / 1')")
             assert code not in js("el('detail-view').textContent")
             assert js("window.onBrowserSearch('https://new.test:9443')")
-            previous = api.preview_totp_secret(uri)["code"]
+            deadline = time.monotonic() + 13
+            while api.preview_totp_secret(uri)["remaining"] != 4:
+                assert time.monotonic() < deadline
+                time.sleep(0.06)
+            old_clipboard = dict(clipboard)
             js("document.querySelector('.quick-action[data-key=T]').click()")
+            wait_for("el('code-dialog').open")
+            assert clipboard == old_clipboard
+            js("el('code-cancel').click()")
+            wait_for("!document.querySelector('.quick-action[data-key=T]').disabled")
+            assert clipboard == old_clipboard
+            js("document.querySelector('.quick-action[data-key=T]').click()")
+            wait_for("el('code-dialog').open")
             wait_for("el('quick-status')?.textContent.includes('动态码已复制')")
-            assert clipboard["sensitive"] and clipboard["value"] in (previous, api.preview_totp_secret(uri)["code"])
+            assert clipboard["sensitive"] and clipboard["value"] == api.preview_totp_secret(uri)["code"]
             assert uri not in js("el('modal-body').textContent")
             js("el('btn-modal-close').click()")
             js("document.querySelector('.reveal-trigger[data-field-key^=recovery]').click()")
@@ -450,9 +464,11 @@ def test_desktop_workflow(tmp_path: Path):
             assert not api.get_status()["is_unlocked"]
             assert js("el('app-workspace').classList.contains('hidden') && !el('account-list').children.length")
             assert not js("!!el('site-origin') || !!el('quick-results')")
-            assert not js("window.onBrowserSearch('https://site.test')")
+            assert js("window.onBrowserSearch('https://site.test')")
+            assert js("!el('quick-results') && !el('account-list').children.length")
             js("el('unlock-password').value=" + json.dumps(master) + "; el('unlock-form').requestSubmit()")
-            wait_for("!!el('btn-detail-fav')")
+            wait_for("!!el('btn-detail-fav') && !!el('site-origin')")
+            js("el('btn-modal-close').click()")
             js("window.delayFavorite()")
             wait_for("!!window.releaseResult")
             second = VaultApi(tmp_path / "second")

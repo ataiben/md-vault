@@ -161,6 +161,7 @@ class VaultApi:
         self._backup_preview: Optional[BackupPreview] = None
         self._csv_preview = None
         self._clipboard_timer: Optional[threading.Timer] = None
+        self._clipboard_owner = None
         self._latest_update_info: Optional[Dict[str, Any]] = None
         self._lock = threading.RLock()
 
@@ -180,6 +181,7 @@ class VaultApi:
                 except Exception as exc:
                     status["close_error"] = f"无法设置关闭行为，关闭窗口将退出程序。{exc}"
             status["close_supported"] = self._window_controls is not None
+            status["prefs_error"] = self._storage.prefs_error
             return status
 
     def set_close_action(self, action: str) -> Dict[str, Any]:
@@ -215,6 +217,7 @@ class VaultApi:
     def quit_app(self) -> None:
         """Detach the close-to-tray handler before an explicit quit or updater restart."""
         with self._lock:
+            self._clear_owned_clipboard()
             if self._window_controls:
                 self._window_controls.close()
                 self._window_controls = None
@@ -227,14 +230,11 @@ class VaultApi:
         self._browser_link = BrowserLink(local_root(), Path(sys.executable), resources, self._open_site_search)
 
     def _open_site_search(self, origin: str) -> bool:
-        with self._lock:
-            if self._doc is None or self._crypto is None or not self._crypto.is_unlocked:
-                return False
-            if not self._window.evaluate_js(f"window.onBrowserSearch({json.dumps(origin)})"):
-                return False
-            self._window.restore()
-            self._window.show()
-            return True
+        if self._window is None or not self._window.evaluate_js(f"window.onBrowserSearch({json.dumps(origin)})"):
+            return False
+        self._window.restore()
+        self._window.show()
+        return True
 
     def browser_settings(self) -> Dict[str, Any]:
         link = self._browser_link
@@ -266,6 +266,7 @@ class VaultApi:
                 return {"ok": False, "error": f"无法准备浏览器扩展: {exc}"}
 
     def _shutdown(self) -> None:
+        self._clear_owned_clipboard()
         if self._browser_link:
             self._browser_link.close()
         if self._global_search:
@@ -549,8 +550,10 @@ class VaultApi:
     ) -> Dict[str, Any]:
         """Configure idle auto-lock timeout (minutes, 0 = disabled) and lock-on-minimize."""
         with self._lock:
-            self._storage.set_auto_lock_minutes(int(auto_lock_minutes))
-            self._storage.set_lock_on_minimize(bool(lock_on_minimize))
+            try:
+                self._storage.set_auto_lock(auto_lock_minutes, lock_on_minimize)
+            except OSError as exc:
+                return {"ok": False, "error": str(exc)}
             return {
                 "ok": True,
                 "auto_lock_minutes": self._storage.auto_lock_minutes,
@@ -1110,16 +1113,18 @@ class VaultApi:
                 return {"ok": False, "error": f"生成动态验证码失败: {exc}"}
 
     def copy_entry_totp(
-        self, entry_id: str, auto_clear_seconds: int = 30
+        self, entry_id: str, auto_clear_seconds: int = 30, avoid_expiring: bool = False
     ) -> Dict[str, Any]:
-        """Generate current TOTP code in Python and copy directly to clipboard with privacy shield."""
-        res = self.get_entry_totp(entry_id)
-        if not res.get("ok"):
-            return res
-        code = str(res.get("code", ""))
-        copy_res = self.copy_to_clipboard(
-            code, auto_clear_seconds=max(0, int(auto_clear_seconds)), sensitive=True
-        )
+        """Let the UI offer a fresh token before writing a nearly expired code."""
+        with self._lock:
+            res = self.get_entry_totp(entry_id)
+            if not res.get("ok"):
+                return res
+            if avoid_expiring and res["expires_at"] - time.time() < 5:
+                return {"ok": False, "expiring": True, "expires_at": res["expires_at"]}
+            copy_res = self.copy_to_clipboard(
+                res["code"], auto_clear_seconds=max(0, int(auto_clear_seconds)), sensitive=True
+            )
         if not copy_res.get("ok"):
             return copy_res
         return {"ok": True, "remaining": res.get("remaining"), "period": res.get("period")}
@@ -1837,35 +1842,57 @@ class VaultApi:
             if sensitive is None
             else bool(sensitive)
         )
-        try:
-            self._set_clipboard_text(str(text), sensitive=is_sensitive)
-        except Exception as exc:
-            return {"ok": False, "error": f"写入剪贴板失败: {exc}"}
+        with self._lock:
+            try:
+                stamp = self._set_clipboard_text(str(text), sensitive=is_sensitive)
+            except Exception as exc:
+                return {"ok": False, "error": f"写入剪贴板失败: {exc}"}
+            if self._clipboard_timer is not None:
+                self._clipboard_timer.cancel()
+                self._clipboard_timer = None
+            self._clipboard_owner = None
+            if auto_clear_seconds and auto_clear_seconds > 0:
+                # A native sequence number distinguishes even two copies of identical text.
+                self._clipboard_owner = stamp if stamp is not None else str(text)
+                timer = threading.Timer(float(auto_clear_seconds), lambda: self._clear_owned_clipboard(timer))
+                timer.daemon = True
+                self._clipboard_timer = timer
+                timer.start()
+            return {"ok": True}
 
-        if self._clipboard_timer is not None:
-            self._clipboard_timer.cancel()
-            self._clipboard_timer = None
-
-        if auto_clear_seconds and auto_clear_seconds > 0:
-            copied_snapshot = str(text)
-
-            def _clear_if_same() -> None:
-                try:
-                    current = self._get_clipboard_text()
-                    if current == copied_snapshot:
+    def _clear_owned_clipboard(self, timer=None) -> None:
+        with self._lock:
+            if timer and self._clipboard_timer is not timer:
+                return
+            owner = self._clipboard_owner
+            if owner is None:
+                return
+            try:
+                if isinstance(owner, str):
+                    if self._get_clipboard_text() == owner:
                         self._set_clipboard_text("", sensitive=True)
-                except Exception:
-                    pass
-
-            timer = threading.Timer(float(auto_clear_seconds), _clear_if_same)
-            timer.daemon = True
-            self._clipboard_timer = timer
-            timer.start()
-
-        return {"ok": True}
+                elif sys.platform == "win32":
+                    self._win32_set_clipboard("", expected_sequence=owner)
+                elif sys.platform == "darwin":
+                    from AppKit import NSPasteboard
+                    pb = NSPasteboard.generalPasteboard()
+                    if pb.changeCount() == owner:
+                        pb.clearContents()
+            except (OSError, RuntimeError) as exc:
+                # Keep the ownership marker for another cleanup attempt on shutdown.
+                if timer and self._window:
+                    self._window.evaluate_js("window.onClipboardClearFailed(); void 0")
+                else:
+                    import warnings
+                    warnings.warn(f"无法清理剪贴板：{exc}", RuntimeWarning)
+                return
+            self._clipboard_owner = None
+            if self._clipboard_timer:
+                self._clipboard_timer.cancel()
+                self._clipboard_timer = None
 
     @staticmethod
-    def _set_clipboard_text(value: str, sensitive: bool = False) -> None:
+    def _set_clipboard_text(value: str, sensitive: bool = False) -> Optional[int]:
         if sys.platform == "darwin":
             if sensitive:
                 from AppKit import NSPasteboard, NSPasteboardTypeString  # type: ignore
@@ -1877,14 +1904,13 @@ class VaultApi:
                         raise RuntimeError(f"无法设置剪贴板隐私标记 {marker}")
                 if pb.setString_forType_(value, NSPasteboardTypeString) is False:
                     raise RuntimeError("无法写入系统剪贴板")
-                return
+                return int(pb.changeCount())
             env = {**os.environ, "LANG": "en_US.UTF-8", "LC_CTYPE": "UTF-8"}
             subprocess.run(["pbcopy"], input=value.encode("utf-8"), env=env, check=True)
             return
 
         if sys.platform == "win32":
-            VaultApi._win32_set_clipboard(value, sensitive=sensitive)
-            return
+            return VaultApi._win32_set_clipboard(value, sensitive=sensitive)
 
         import tkinter as tk
 
@@ -1920,7 +1946,9 @@ class VaultApi:
         return val
 
     @staticmethod
-    def _win32_set_clipboard(value: str, sensitive: bool = False) -> None:
+    def _win32_set_clipboard(
+        value: str, sensitive: bool = False, *, expected_sequence: Optional[int] = None
+    ) -> Optional[int]:
         import ctypes
 
         CF_UNICODETEXT = 13
@@ -1972,8 +2000,14 @@ class VaultApi:
                 raise RuntimeError(f"无法写入剪贴板隐私标记 {fmt_name}")
 
         try:
+            # Compare and clear under the same OpenClipboard lock.
+            user32.GetClipboardSequenceNumber.restype = ctypes.c_uint
+            if expected_sequence is not None and user32.GetClipboardSequenceNumber() != expected_sequence:
+                return None
             if not user32.EmptyClipboard():
                 raise RuntimeError("无法清空系统剪贴板")
+            if expected_sequence is not None:
+                return None
             # Do not publish sensitive text if any privacy marker fails.
             if sensitive:
                 _set_zero_dword_format("ExcludeClipboardContentFromMonitorProcessing")
@@ -1993,6 +2027,7 @@ class VaultApi:
             if not user32.SetClipboardData(CF_UNICODETEXT, h_mem):
                 kernel32.GlobalFree(h_mem)
                 raise RuntimeError("写入剪贴板数据失败")
+            return user32.GetClipboardSequenceNumber()
         finally:
             user32.CloseClipboard()
 
@@ -2174,7 +2209,10 @@ class VaultApi:
     def set_auto_check_updates(self, enabled: bool) -> Dict[str, Any]:
         """Enable or disable automatic GitHub Release update check on startup."""
         with self._lock:
-            self._storage.set_auto_check_updates(bool(enabled))
+            try:
+                self._storage.set_auto_check_updates(bool(enabled))
+            except OSError as exc:
+                return {"ok": False, "error": str(exc)}
             return {"ok": True, "auto_check_updates": self._storage.auto_check_updates}
 
     def check_app_update(self) -> Dict[str, Any]:
@@ -2223,6 +2261,8 @@ class VaultApi:
                 self._doc = None
                 self._base_doc = None
                 self._storage.stop_watching()
+
+            self._clear_owned_clipboard()
 
             def _force_exit() -> None:
                 os._exit(0)

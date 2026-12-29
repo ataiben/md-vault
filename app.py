@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Tuple
 
@@ -21,9 +22,8 @@ def _is_writable_dir(directory: Path) -> bool:
     """Check whether the directory can be created and written to."""
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        probe = directory / ".md_vault_write_probe.tmp"
-        probe.write_bytes(b"ok")
-        probe.unlink(missing_ok=True)
+        with tempfile.TemporaryFile(dir=directory) as probe:
+            probe.write(b"ok")
         return True
     except Exception:
         return False
@@ -163,6 +163,22 @@ def _apply_windows_app_icon(window: Any, ico_path: Path) -> None:
 
 def main() -> None:
     resource_root, data_root = resolve_runtime_paths()
+    if sys.platform in ("win32", "darwin"):
+        from core.instance import DesktopInstance
+        from core.browser_bridge import local_root
+
+        instance = DesktopInstance(local_root().parent / "Sessions", data_root)
+        if not instance.acquire():
+            return
+        try:
+            _run_window(resource_root, data_root, instance)
+        finally:
+            instance.close()
+    else:
+        _run_window(resource_root, data_root)
+
+
+def _run_window(resource_root: Path, data_root: Path, instance=None) -> None:
     ui_entry = resource_root / "ui" / "index.html"
     ico_path = resource_root / "ui" / "assets" / "icon.ico"
     png_icon_path = resource_root / "ui" / "assets" / "icon.png"
@@ -179,6 +195,13 @@ def main() -> None:
         text_select=True,
     )
     vault_api._bind_window(window)
+    if instance:
+        def activate():
+            if not window.events.closed.is_set():
+                window.restore()
+                window.show()
+
+        instance.listen(activate)
     _apply_windows_app_icon(window, ico_path)
     if getattr(sys, "frozen", False) and sys.platform in ("win32", "darwin"):
         vault_api._start_browser_link(resource_root / "browser_extension")

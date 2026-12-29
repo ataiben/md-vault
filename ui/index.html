@@ -40,6 +40,10 @@
 
       <!-- Unlock Existing Vault Form -->
       <form id="unlock-form" class="auth-form hidden">
+        <div id="pending-site" class="hidden">
+          <div>解锁后查找 <bdi dir="ltr"></bdi></div>
+          <button type="button" class="link-btn" id="cancel-site">取消查找</button>
+        </div>
         <div class="vault-badge-row">
           <span class="status-dot locked"></span>
           <span id="unlock-vault-name">我的账号密码库</span>
@@ -444,6 +448,15 @@
       <div class="modal-footer" id="modal-footer"></div>
     </div>
   </div>
+
+  <dialog class="modal-card" id="code-dialog" aria-labelledby="code-title">
+    <div class="modal-header"><h3 id="code-title">动态码即将到期</h3></div>
+    <div class="modal-body" id="code-wait" role="status"></div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-ghost" id="code-cancel">取消</button>
+      <button type="button" class="btn btn-primary" id="code-now">立即复制</button>
+    </div>
+  </dialog>
 
   <!-- A title-bar close request can arrive while another dialog contains unsaved input. -->
   <dialog class="modal-card" id="close-dialog" aria-labelledby="close-title" aria-describedby="close-hint close-security">

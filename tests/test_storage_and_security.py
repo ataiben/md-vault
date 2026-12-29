@@ -320,6 +320,9 @@ def test_clipboard_privacy_formats_macos(tmp_path: Path, monkeypatch):
     pb_records = []
 
     class FakePasteboard:
+        def changeCount(self):
+            return len(pb_records)
+
         def clearContents(self):
             pb_records.append(("clear", None, None))
 
@@ -368,6 +371,13 @@ def test_live_windows_clipboard_privacy_formats(tmp_path: Path):
             assert api._get_clipboard_text() == text
             for fmt in formats:
                 assert bool(user32.IsClipboardFormatAvailable(fmt)) is sensitive
+        assert api.copy_to_clipboard("Disposable sample", 30, True)["ok"]
+        api._shutdown()
+        assert api._win32_get_clipboard() == ""
+        assert api.copy_to_clipboard("Repeated sample", 30, True)["ok"]
+        VaultApi._win32_set_clipboard("Repeated sample", sensitive=True)
+        api._shutdown()
+        assert api._win32_get_clipboard() == "Repeated sample"
         VaultApi._win32_set_clipboard("", sensitive=True)
     finally:
         api._storage.stop_watching()
