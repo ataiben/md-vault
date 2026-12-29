@@ -1,6 +1,7 @@
 """Run separately on a Windows desktop with Ctrl+Alt+K free: pytest tests/desktop_tray.py."""
 import ctypes
 import json
+import os
 import secrets
 import sys
 import time
@@ -23,9 +24,15 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
     assert api.save_entry({"title": "Sample", "url": "https://site.test", "password": secrets.token_urlsafe()})["ok"]
     api.lock_vault()
     page = Path(__file__).resolve().parents[1] / "ui" / "index.html"
+    # On a hosted desktop exercise the actual focusable window. Off-screen,
+    # non-activating windows do not reproduce foreground restoration on Windows.
+    local = not os.getenv("GITHUB_ACTIONS")
     window = webview.create_window(
-        "Tray test", str(page), js_api=api, hidden=True, focus=False, x=-16000, y=-16000,
+        "Tray test", str(page), js_api=api, hidden=local, focus=not local,
+        x=-16000 if local else None, y=-16000 if local else None,
     )
+    native_closes = []
+    window.events.closing += lambda: native_closes.append(time.monotonic())
     api._bind_window(window)
     outcome = Future()
 
@@ -43,8 +50,10 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
                 if predicate():
                     return
                 time.sleep(0.05)
-            state = js("[document.visibilityState, el('close-dialog').open, document.activeElement?.id]")
+            state = js("[document.visibilityState, el('close-dialog').open, document.activeElement?.id, "
+                       "window.dialogTransitions]")
             raise AssertionError(f"{label} (visible={user.IsWindowVisible(hwnd)}, "
+                                 f"closes={len(native_closes)}, same_handle={hwnd == window.native.Handle.ToInt64()}, "
                                  f"choice={api._storage.close_action}, webview={state})")
 
         def unlock():
@@ -80,6 +89,9 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
             hwnd = window.native.Handle.ToInt64()
             js("window.el=id=>document.getElementById(id); void 0")
             wait(lambda: js("el('quick-key').textContent.length > 0"), "startup")
+            js("""window.dialogTransitions = [];
+                new MutationObserver(() => dialogTransitions.push(el('close-dialog').open))
+                  .observe(el('close-dialog'), {attributes:true, attributeFilter:['open']}); void 0""")
             controls = api._window_controls
             assert controls and api._global_search is None
             window.show()

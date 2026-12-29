@@ -186,7 +186,7 @@ def test_user_journeys(tmp_path):
     page = Path(__file__).resolve().parents[1] / "ui" / "index.html"
     # WebKit needs a window on a real screen to apply floating window bounds.
     window = webview.create_window("Journey", str(page), js_api=api, hidden=sys.platform != "darwin",
-                                   focus=False, width=940, height=600, min_size=(940, 600))
+                                   focus=sys.platform == "darwin", width=940, height=600, min_size=(940, 600))
     api._bind_window(window)
     result = Future()
 
@@ -206,12 +206,22 @@ def test_user_journeys(tmp_path):
             wait("!!el('btn-detail-edit')")
 
         try:
-            assert window.events.loaded.wait(15)
-            js("window.el=id=>document.getElementById(id);void 0")
-            wait("el('quick-key').textContent.length>0")
             if sys.platform == "darwin":
                 from core.desktop import on_mac_main_thread
 
+                assert window.events.shown.wait(15), "Cocoa window was not shown"
+                if not window.events.loaded.wait(15):
+                    def webkit_state():
+                        view = window.gui.BrowserView.instances[window.uid].webview
+                        return (view.isLoading(), view.estimatedProgress(), bool(view.URL()),
+                                window.events.before_load.is_set())
+                    raise AssertionError(f"WebKit did not load the UI (loading, progress, URL, bridge): "
+                                         f"{on_mac_main_thread(webkit_state)}")
+            else:
+                assert window.events.loaded.wait(15)
+            js("window.el=id=>document.getElementById(id);void 0")
+            wait("el('quick-key').textContent.length>0")
+            if sys.platform == "darwin":
                 assert api._window_controls is not None
                 on_mac_main_thread(lambda: api._window_controls.button.performClick_(None))
                 wait("el('close-dialog').open")
