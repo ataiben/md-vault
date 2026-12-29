@@ -42,6 +42,14 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
         user = ctypes.WinDLL("user32", use_last_error=True)
         user.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
         user.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        user.IsWindowEnabled.argtypes = [ctypes.c_void_p]
+        user.GetForegroundWindow.restype = ctypes.c_void_p
+        user.GetSystemMenu.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user.GetSystemMenu.restype = ctypes.c_void_p
+        user.GetMenuState.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]
+        user.SendMessageTimeoutW.argtypes = [
+            *user.PostMessageW.argtypes, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_size_t),
+        ]
         js = window.evaluate_js
 
         def wait(predicate, label):
@@ -52,9 +60,10 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
                 time.sleep(0.05)
             state = js("[document.visibilityState, el('close-dialog').open, document.activeElement?.id, "
                        "window.dialogTransitions]")
+            menu_state = user.GetMenuState(user.GetSystemMenu(hwnd, False), 0xF060, 0)
             raise AssertionError(f"{label} (visible={user.IsWindowVisible(hwnd)}, "
-                                 f"closes={len(native_closes)}, same_handle={hwnd == window.native.Handle.ToInt64()}, "
-                                 f"choice={api._storage.close_action}, webview={state})")
+                                 f"enabled={user.IsWindowEnabled(hwnd)}, foreground={user.GetForegroundWindow()==hwnd}, "
+                                 f"menu={menu_state}, closes={len(native_closes)}, webview={state})")
 
         def unlock():
             js("el('unlock-password').value=" + json.dumps(master) + "; el('unlock-form').requestSubmit()")
@@ -64,8 +73,14 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
             # SC_CLOSE follows the title-bar X and Alt+F4 path.
             assert user.PostMessageW(hwnd, 0x0112, 0xF060, 0)
 
-        def ask(label="close prompt"):
-            close_button()
+        def ask(label="close prompt", *, sent=False):
+            if sent:
+                # The title bar sends WM_SYSCOMMAND synchronously; also exercise
+                # the posted form of the same request on every round.
+                result = ctypes.c_size_t()
+                assert user.SendMessageTimeoutW(hwnd, 0x0112, 0xF060, 0, 0x0002, 3000, ctypes.byref(result))
+            else:
+                close_button()
             wait(lambda: js("el('close-dialog').open"), label)
             assert user.IsWindowVisible(hwnd)
 
@@ -116,6 +131,9 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
                 assert api._storage.close_action == "ask" and api._global_search is None
                 menu(0)
                 wait(lambda: user.IsWindowVisible(hwnd), "tray restore without shortcut")
+                ask(f"immediate title close after restore {index + 1}", sent=True)
+                js("el('close-cancel').click()")
+                assert not js("el('close-dialog').open")
 
             # A registration conflict must not disable the independent close handler.
             assert user.RegisterHotKey(None, 97, 0x4003, ord("K"))
