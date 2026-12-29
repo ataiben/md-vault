@@ -99,6 +99,40 @@ def _password_change(js, wait, api, clipboard, login, unlock):
     js("document.querySelector('[data-filter-type=all]').click()")
 
 
+def _organize(js, wait, api):
+    js("el('btn-new-entry').click(); el('field-title').value='支付宝'; el('field-aliases').value='钱包, 常用付款'")
+    js("el('field-username').value='demo@example.org';el('field-url').value='https://example.org/other'")
+    js("el('entry-editor').requestSubmit()")
+    wait("el('count-all').textContent==='2' && el('duplicate-count').textContent==='1'")
+    for word in ("zfb", "zhifubao", "钱包", "cyfk"):
+        js("el('search-input').value="+json.dumps(word)+";el('search-input').dispatchEvent(new Event('input'))")
+        assert js("el('account-list').children.length===1 && el('account-list').textContent.includes('支付宝')")
+    js("el('btn-clear-search').click();el('btn-organize').click()")
+    assert js("el('organize-rows').textContent.includes('支付宝')")
+    js("el('organize-rows').querySelector('button').click()")
+    wait("!!el('merge-options')")
+    assert js("el('merge-options').textContent.includes('隐藏内容')")
+    js("el('modal-footer').lastChild.click()")
+    wait("el('count-all').textContent==='1' && el('inactive-count').textContent==='1'")
+    assert js("el('account-list').textContent.includes('支付宝')")
+    js("document.querySelector('.toast-action').click()")
+    wait("el('count-all').textContent==='2' && el('inactive-count').textContent==='0'")
+    js("el('btn-detail-archive').click(); el('modal-footer').lastChild.click()")
+    wait("el('inactive-count').textContent==='1'")
+    js("el('btn-inactive').click()")
+    assert js("el('organize-rows').textContent.includes('支付宝')")
+    js("el('organize-rows').querySelector('button').click()")
+    wait("el('inactive-count').textContent==='0'")
+    js("el('btn-detail-delete').click(); el('modal-footer').lastChild.click()")
+    wait("el('inactive-count').textContent==='1'")
+    js("el('btn-inactive').click()")
+    assert js("el('organize-rows').textContent.includes('永久删除')")
+    js("el('organize-rows').querySelector('.btn-danger-ghost').click()")
+    js("el('modal-footer').lastChild.click()")
+    wait("el('inactive-count').textContent==='0'")
+    assert len(api.get_vault_data()["entries"]) == 1
+
+
 def test_user_journeys(tmp_path):
     api = VaultApi(tmp_path)
     api._storage.set_auto_check_updates(False)
@@ -139,6 +173,7 @@ def test_user_journeys(tmp_path):
             unlock()
             _login(js, wait, api, clipboard, login)
             _password_change(js, wait, api, clipboard, login, unlock)
+            _organize(js, wait, api)
             result.set_result(True)
         except BaseException as exc:
             result.set_exception(exc)

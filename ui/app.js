@@ -8,6 +8,8 @@
     vaultVersion: 2,
     categories: [],
     entries: [],
+    inactive: [],
+    duplicateGroups: [],
     tagCounts: {},
     savedTags: {},
     editingCustomFields: null,
@@ -63,7 +65,7 @@
       .replace(/'/g, "&#39;");
   }
 
-  function showToast(message, type = "info", group = "") {
+  function showToast(message, type = "info", group = "", action = null) {
     const container = $("toast-container");
     const el = document.createElement("div");
     for (const previous of container.children) {
@@ -75,12 +77,20 @@
     if (group) el.dataset.group = group;
     el.className = `toast ${type}`;
     el.textContent = message;
+    if (action) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "link-btn toast-action";
+      button.textContent = action.label;
+      button.onclick = () => { el.remove(); action.run(); };
+      el.appendChild(button);
+    }
     container.appendChild(el);
     setTimeout(() => {
       el.style.opacity = "0";
       el.style.transition = "opacity 0.25s ease";
       setTimeout(() => el.remove(), 260);
-    }, 2800);
+    }, action ? 12000 : 2800);
   }
 
   function pickAvatarLabel(entry) {
@@ -731,6 +741,8 @@
     state.savedTags = {};
     state.tagCounts = {};
     state.entries = [];
+    state.inactive = [];
+    state.duplicateGroups = [];
     state.recentIds = [];
     clearLoginStep();
     state.selectedContact = "";
@@ -806,6 +818,9 @@
     state.vaultPath = res.vault_path || "";
     state.categories = res.categories || [];
     state.entries = res.entries || [];
+    state.inactive = res.inactive;
+    state.duplicateGroups = res.duplicate_groups;
+    state.recentIds = state.recentIds.filter(id => state.entries.some(e => e.id === id));
     $("quick-query")?.dispatchEvent(new Event("entrieschange"));
     state.today = localDay();
     state.tagCounts = res.tag_counts || {};
@@ -1035,10 +1050,23 @@
   function matchesSearch(entry, terms) {
     if (!terms.length) return true;
     const text = [
-      entry.title, entry.category, entry.platform, entry.username, entry.phone,
+      entry.title, ...entry.aliases, entry.phonetic, entry.category, entry.platform, entry.username, entry.phone,
       entry.recovery_email, entry.login_via, entry.expires_on, entry.url, ...entry.origins, entry.notes, ...(entry.tags || []),
     ].join(" ").toLowerCase();
     return terms.every(term => text.includes(term));
+  }
+
+  function sortSearch(matches, terms, quick = false) {
+    const recent = new Map(state.recentIds.map((id, i) => [id, i]));
+    const query = terms.join(" ");
+    function score(entry) {
+      const exact = query && [entry.title, ...entry.aliases, entry.platform, entry.username]
+        .some(value => value.toLowerCase() === query);
+      return (exact ? 100 : 0) + (terms.length && entry.favorite ? 15 : 0)
+        + (recent.has(entry.id) ? 10 - recent.get(entry.id) : 0);
+    }
+    if (terms.length || quick) matches.sort((a, b) => score(b) - score(a));
+    return recent;
   }
 
   function rememberEntry(entry) {
@@ -1545,8 +1573,7 @@
         if (origin && !matchesSite(entry, origin)) return false;
         return matchesSearch(entry, terms);
       });
-      const recent = new Map(state.recentIds.map((id, i) => [id, i]));
-      matches.sort((a, b) => (recent.get(a.id) ?? 10) - (recent.get(b.id) ?? 10));
+      const recent = sortSearch(matches, terms, true);
       clear.classList.toggle("hidden", !input.value);
       list.replaceChildren();
       list.scrollTop = 0;
@@ -1811,6 +1838,7 @@
       return matchesSearch(entry, terms);
     });
     if (state.filterType === "expiry") entries.sort((a, b) => a.expires_on.localeCompare(b.expires_on));
+    else sortSearch(entries, terms);
     return entries;
   }
 
@@ -1848,6 +1876,9 @@
     $("count-pending").textContent = pending;
     $("nav-pending").classList.toggle("hidden", !pending);
     if (!pending && state.filterType === "pending") state.filterType = "all";
+    $("inactive-count").textContent = state.inactive.length;
+    $("duplicate-count").textContent = state.duplicateGroups.length;
+    $("duplicate-count").classList.toggle("hidden", !state.duplicateGroups.length);
     $("count-all").textContent = state.entries.length;
     $("count-fav").textContent = state.entries.filter((e) => e.favorite).length;
     const due = state.entries.filter(needsReminder);
@@ -2546,6 +2577,7 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
             <span>编辑</span>
           </button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-detail-archive">归档</button>
           <button type="button" class="btn btn-danger-ghost btn-sm" id="btn-detail-delete">删除</button>
         </div>
       </div>
@@ -2688,7 +2720,8 @@
 
     $("btn-detail-duplicate").addEventListener("click", () => openEditorById(entry.id, true));
     $("btn-detail-edit").addEventListener("click", () => openEditorById(entry.id, false));
-    $("btn-detail-delete").addEventListener("click", () => confirmDeleteEntry(entry));
+    $("btn-detail-archive").addEventListener("click", () => organization.move([entry], "archived"));
+    $("btn-detail-delete").addEventListener("click", () => organization.move([entry], "trash"));
     $("btn-detail-history").addEventListener("click", () => openBackupHistoryModal(entry.id));
     $("btn-rotate").addEventListener("click", () => openPasswordChange(entry));
     $("view-provider")?.addEventListener("click", () => {
@@ -3010,6 +3043,11 @@
 
   const formatUpgradeHint = "保存后此库将升级为格式 4，v0.5.2 及更早版本无法解锁。请先备份，并升级其他设备。";
 
+  function updateAliasHint() {
+    $("alias-upgrade").classList.toggle("hidden", state.vaultVersion >= 4 || !$("field-aliases").value.trim());
+    $("alias-upgrade").textContent = formatUpgradeHint;
+  }
+
   function renderEditorOrigins() {
     const { origins } = state.editorSession;
     $("origin-count").textContent = origins.length ? "· " + origins.length : "";
@@ -3078,6 +3116,8 @@
         ? `${entry.title} (副本)`
         : entry.title || ""
       : "";
+    $("field-aliases").value = hasSource ? entry.aliases.join(", ") : "";
+    updateAliasHint();
     $("field-tags").value = hasSource ? (entry.tags || []).join(", ") : state.filterTag || "";
     $("field-username").value = hasSource ? entry.username || "" : "";
     $("field-password").value = hasSource ? entry.password || "" : "";
@@ -3232,6 +3272,7 @@
       category: $("field-category").value.trim(),
       platform: $("field-platform").value.trim(),
       title: $("field-title").value.trim(),
+      aliases: $("field-aliases").value.split(/[,，]/).map(s => s.trim()).filter(Boolean),
       favorite: $("field-favorite").checked,
       tags: $("field-tags").value,
       username: $("field-username").value.trim(),
@@ -3304,24 +3345,15 @@
     await doSave();
   }
 
-  function confirmDeleteEntry(entry) {
-    openModal({
-      title: "确认删除账号",
-      bodyHtml: `<p style="line-height:1.6">确定要从本地 Markdown 密码库中删除 <strong>${escapeHtml(
-        entry.title
-      )}</strong> 吗？<br/><span style="font-size:12px;color:var(--text-muted)">删除前系统会自动在 .vault_backups 目录保留分层历史快照。</span></p>`,
-      footerButtons: [
-        { label: "取消", className: "btn-ghost", onClick: closeModal },
-        {
-          label: "确认删除",
-          className: "btn-danger",
-          onClick: () => {
-            closeModal();
-            updateEntryFromDetail(mode => api().delete_entry(entry.id, mode), "账号记录已删除");
-          },
-        },
-      ],
-    });
+  function applyOrganization(result, selectedId) {
+    closeModal();
+    if (selectedId) {
+      clearSearch();
+      state.filterType = "all";
+      state.filterCategory = state.filterTag = "";
+    }
+    applyUnlockedState(result, selectedId);
+    $("account-list").querySelector(".active")?.scrollIntoView({ block: "nearest" });
   }
 
   // ==================== CATEGORY MODALS ====================
@@ -3394,7 +3426,7 @@
               if (state.filterType === "category" && state.filterCategory === oldName) {
                 state.filterCategory = newName;
               }
-              showToast("分类已重命名", "success");
+              organization.notify("分类已重命名", res.undo_id);
               applyUnlockedState(res, state.selectedId);
             };
             await doRename("abort");
@@ -3406,9 +3438,13 @@
   }
 
   function openDeleteCategoryModal(catName, count) {
+    const hidden = state.inactive.filter(entry => entry.category === catName).length;
+    if (catName === "未分类" && count + hidden) {
+      return showToast("「未分类」仍有账号，请先将它们移到其他分类。", "info");
+    }
     const hint =
-      count > 0
-        ? `该分类下包含 <strong>${count}</strong> 条账号记录，删除分类后这些账号将自动移入「<strong>未分类</strong>」，数据不会丢失。`
+      count + hidden > 0
+        ? `该分类下有 <strong>${count}</strong> 个使用中的账号${hidden ? "，另有 " + hidden + " 个归档、已注销或回收站账号" : ""}。删除分类后均移入「未分类」，保留原状态。`
         : `该分类下当前没有账号记录，可直接移除。`;
     openModal({
       title: `移除分类「${catName}」`,
@@ -3430,7 +3466,7 @@
                   state.filterType = "all";
                   state.filterCategory = "";
                 }
-                showToast(`分类「${catName}」已移除`, "info");
+                organization.notify(`分类「${catName}」已移除`, res.undo_id);
                 applyUnlockedState(res, state.selectedId);
               } else {
                 showToast(res.error || "操作失败", "error");
@@ -3975,8 +4011,7 @@
     }
   }
 
-  function openBatchEdit() {
-    const visible = getFilteredEntries();
+  function openBatchEdit(visible = getFilteredEntries()) {
     const categoryOptions = state.categories.map(c =>
       `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
     const selected = new Set();
@@ -3999,6 +4034,11 @@
         <p class="binding-help">仅修改勾选账号的分类和标签，保存前自动生成一份历史快照。</p>`,
       footerButtons: [
         { label: "取消", onClick: closeModal },
+        { label: "批量归档", onClick: () => {
+          if (selected.size && confirmEditorDiscard("归档账号")) {
+            organization.move(visible.filter(e => selected.has(e.id)), "archived");
+          }
+        } },
         { label: "保存修改", className: "btn-primary", onClick: submit },
       ],
     });
@@ -4006,7 +4046,7 @@
     const save = $("modal-footer").lastElementChild;
     const boxes = [];
     function sync() {
-      save.disabled = !selected.size;
+      save.previousElementSibling.disabled = save.disabled = !selected.size;
       save.textContent = `保存修改（${selected.size}）`;
     }
     for (const entry of visible) {
@@ -4051,7 +4091,7 @@
         state.filterTag = "";
         clearSearch();
         applyUnlockedState(result, ids[0]);
-        showToast(`已整理 ${result.changed_count} 个账号`, "success");
+        organization.notify(`已整理 ${result.changed_count} 个账号`, result.undo_id);
       };
       commit();
     }
@@ -4115,7 +4155,7 @@
     function updateSummary() {
       submit.disabled = !selected.size;
       submit.textContent = `导入选中项（${selected.size}）`;
-      if (state.vaultVersion < 4 && rows.some(r => selected.has(r.id) && r.origins.length)) {
+      if (state.vaultVersion < 4 && rows.some(r => selected.has(r.id) && (r.origins.length || r.aliases.length))) {
         $("csv-warning").textContent = formatUpgradeHint;
         return;
       }
@@ -4187,7 +4227,7 @@
         <div class="ie-section-card" style="margin-bottom:0">
           <div class="ie-section-title">📤 导出当前密码库备份</div>
           <p style="font-size:12.5px;color:var(--text-secondary);line-height:1.55;margin-bottom:10px">
-            待确认密码仅随加密 Markdown 备份保存，不导出到 CSV。<strong>明文 CSV 包含密码、动态码密钥、恢复码、密保答案和全部私密字段</strong>。导出需再次验证主密码。为保留原始内容未转义公式，请勿直接用表格软件打开。
+            CSV 只导出使用中的账号，不含待确认密码、归档、已注销和回收站记录。完整备份请选择加密 Markdown。<strong>明文 CSV 包含密码、动态码密钥、恢复码、密保答案和全部私密字段</strong>。导出需再次验证主密码。为保留原始内容未转义公式，请勿直接用表格软件打开。
           </p>
           <div style="margin-bottom:12px">
             <button type="button" class="btn btn-ghost btn-sm" id="btn-ie-export-md">🔒 导出加密 Markdown 备份 (.md)</button>
@@ -4499,6 +4539,7 @@
       btn.addEventListener("click", () => showPassword(input, input.type === "password"));
     });
 
+    $("field-aliases").addEventListener("input", updateAliasHint);
     $("add-origin").addEventListener("click", addEditorOrigin);
     $("field-origin").addEventListener("input", ev => {
       const value = ev.target.value.trim();
@@ -4736,7 +4777,9 @@
       chooseWindowAction("quit", false);
     });
     $("btn-bindings").addEventListener("click", openBindings);
-    $("btn-batch").addEventListener("click", openBatchEdit);
+    $("btn-batch").addEventListener("click", () => openBatchEdit());
+    $("btn-inactive").addEventListener("click", () => beforeLeavingEditor(() => organization.collection()));
+    $("btn-organize").addEventListener("click", () => beforeLeavingEditor(() => organization.assistant()));
 
     // Search Bar
     const search = $("search-input");
@@ -5023,6 +5066,11 @@
       $("search-input").placeholder = "搜索标题、账号、平台、标签、手机、备注... (⌘F)";
     }
   }
+
+  const organization = window.createOrganization({
+    $, state, api, escapeHtml, openModal, closeModal, showToast, workspaceResult, sessionResult,
+    openEditorById, openBatchEdit, applyOrganization, openConflictModal, formatUpgradeHint,
+  });
 
   bindEvents();
 

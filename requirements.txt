@@ -5,3 +5,4 @@ PyYAML>=6.0
 watchfiles>=0.21
 Pillow>=11.3
 zxing-cpp>=2.3
+pypinyin>=0.53,<1

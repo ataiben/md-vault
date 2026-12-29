@@ -18,8 +18,10 @@ from core.crypto import (
     is_v2_encrypted_token,
 )
 from core.models import (
+    ACCOUNT_STATUS,
     AccountEntry,
     SecurityQA,
+    validate_aliases,
     VaultDocument,
     VaultHeader,
     generate_entry_id,
@@ -111,7 +113,7 @@ def _anchor_slug(category: str) -> str:
 
 def upgrade_header(doc: VaultDocument, crypto: CryptoEngine) -> bool:
     """A distinct verifier keeps incompatible clients from rewriting new fields."""
-    if any(e.origins or e.pending_password for e in doc.entries):
+    if any(e.origins or e.pending_password or e.aliases or e.status != "active" for e in doc.entries):
         version, marker = 4, ACCOUNT_VERIFIER
     elif any(e.private_fields for e in doc.entries):
         version, marker = 3, PRIVATE_VERIFIER
@@ -282,6 +284,7 @@ def redact_entry_for_list(
         "expires_on": entry.expires_on,
         "url": entry.url,
         "origins": list(entry.origins),
+        "aliases": list(entry.aliases),
         "security_questions": [
             {
                 "question": qa.question,
@@ -457,8 +460,12 @@ def dumps_vault(doc: VaultDocument) -> str:
                 lines.append(f"- **更新日期**: {entry.updated_at or now_timestamp()}")
                 lines.append("")
 
-                if entry.origins or entry.pending_password:
+                if entry.origins or entry.pending_password or entry.aliases or entry.status != "active":
                     lines.append("#### MD-Vault · 账号管理")
+                    if entry.status != "active":
+                        lines.append(f"- **账号状态**: {ACCOUNT_STATUS[entry.status]}")
+                    for alias in validate_aliases(entry.aliases):
+                        lines.append(f"- **搜索别名**: {_wrap_inline_code(alias)}")
                     if entry.pending_password:
                         if not is_v2_encrypted_token(entry.pending_password):
                             raise ValueError(f"条目 {entry.id} 的待确认密码尚未加密，已中止写入")
@@ -683,6 +690,13 @@ def loads_vault(markdown_text: str) -> VaultDocument:
             if current_sub == "management":
                 if key == "关联站点":
                     current_entry.origins.extend(validate_origins([_strip_single_backticks(raw_val)]))
+                elif key == "搜索别名":
+                    current_entry.aliases.extend(validate_aliases([_strip_single_backticks(raw_val)]))
+                elif key == "账号状态":
+                    states = {label: status for status, label in ACCOUNT_STATUS.items()}
+                    if raw_val not in states:
+                        raise ValueError("条目状态无效，请检查归档与回收站标记")
+                    current_entry.status = states[raw_val]
                 elif key == "待确认密码":
                     if current_entry.pending_password:
                         raise ValueError(f"条目 {current_entry.id} 的待确认密码重复")

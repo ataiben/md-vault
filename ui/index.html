@@ -165,6 +165,12 @@
                 <span class="nav-count hidden" id="count-health">0</span>
               </li>
             </ul>
+            <button type="button" class="nav-item" id="btn-organize">
+              <span>🧹 整理助手</span><span class="nav-count hidden" id="duplicate-count"></span>
+            </button>
+            <button type="button" class="nav-item" id="btn-inactive">
+              <span>📦 归档与回收站</span><span class="nav-count" id="inactive-count">0</span>
+            </button>
             <button type="button" class="nav-item" id="btn-bindings">
               <span>🔗 换绑检查</span><span aria-hidden="true">›</span>
             </button>
@@ -172,7 +178,7 @@
 
           <div class="nav-section">
             <div class="nav-section-header">
-              <span class="nav-section-title">分类归档</span>
+              <span class="nav-section-title">账号分类</span>
               <button type="button" class="mini-action-btn" id="btn-add-category" title="新建分类">+ 新建</button>
             </div>
             <ul class="nav-list" id="category-nav-list"></ul>
@@ -268,8 +274,8 @@
             <input
               type="text"
               id="search-input"
-              placeholder="搜索账号，空格分隔关键词"
-              aria-label="在当前列表搜索账号" title="↑ ↓ 切换记录，Esc 清空搜索"
+              placeholder="搜索账号、别名或拼音"
+              aria-label="在当前列表搜索账号" title="支持拼音首字母和空格分词。↑ ↓ 切换记录，Esc 清空搜索"
               autocomplete="off"
             />
             <button type="button" id="btn-clear-search" class="clear-search-btn hidden" title="清空搜索">×</button>
@@ -329,9 +335,16 @@
               </div>
             </div>
 
-            <div class="form-group">
-              <label for="field-title">条目显示名称 *</label>
-              <input type="text" id="field-title" placeholder="如：GitHub · 个人主力账号 / Gmail · 工作主邮箱" required />
+            <div class="form-grid-2">
+              <div class="form-group">
+                <label for="field-title">条目显示名称 *</label>
+                <input type="text" id="field-title" placeholder="如：GitHub · 个人主力账号" required />
+              </div>
+              <div class="form-group">
+                <label for="field-aliases">搜索别名（明文）</label>
+                <input type="text" id="field-aliases" autocomplete="off" placeholder="如：代码仓库，工作代码">
+                <p id="alias-upgrade" class="quick-hint hidden"></p>
+              </div>
             </div>
 
             <div class="form-group">
@@ -499,6 +512,7 @@
     </div>
   </dialog>
 
+  <script src="organization.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

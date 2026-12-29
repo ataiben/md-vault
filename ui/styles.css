@@ -767,13 +767,13 @@ textarea {
   font-size: 13px;
   transition: background 0.12s ease;
 }
-#btn-bindings {
+button.nav-item {
   width: 100%;
+  font-family: inherit;
   border: 0;
   margin-top: 2px;
   background: transparent;
 }
-#btn-bindings:hover,
 .nav-item:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
@@ -1843,6 +1843,28 @@ button:disabled { opacity: .5; cursor: default; }
   font-weight: 500;
   animation: slideIn 0.18s ease;
 }
+.toast-action { pointer-events: auto; margin-left: 14px; font-weight: 600; }
+.modal-card:has(#organize-tabs), .modal-card:has(#merge-options) { max-width: 700px; }
+.organize-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+.organize-tabs button { white-space: normal; }
+.organize-tabs button[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
+.organize-rows { max-height: 43vh; margin-top: 12px; overflow-y: auto; }
+.organize-rows .field-row { padding: 11px 6px; gap: 12px; }
+.organize-rows .field-meta { min-width: 0; overflow-wrap: anywhere; }
+.organize-rows .field-label { margin-top: 3px; }
+.organize-rows .field-ops { flex-shrink: 0; }
+.organize-rows strong { font-size: 13px; font-weight: 600; }
+.organize-empty { padding: 24px; text-align: center; color: var(--text-secondary); font-size: 13px; }
+.merge-row.duplicate-row {
+  grid-template-columns: minmax(92px, .55fr) minmax(0, 1fr) minmax(0, 1fr);
+  margin: 0;
+  align-items: center;
+  padding: 8px 0;
+  border-top: 1px solid var(--border-subtle);
+  overflow-wrap: anywhere;
+}
+.duplicate-row label:has(input:checked) { color: var(--text-primary); }
+.duplicate-row label { color: var(--text-secondary); white-space: pre-wrap; }
 .toast.success {
   border-left: 4px solid var(--success);
 }

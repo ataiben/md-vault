@@ -44,6 +44,16 @@ def validate_expiry_date(value: str) -> str:
     return value
 
 
+ACCOUNT_STATUS = {"active": "使用中", "archived": "已归档", "closed": "已注销", "trash": "回收站"}
+
+
+def validate_aliases(values: object) -> List[str]:
+    if not isinstance(values, list) or not all(isinstance(v, str) and v.strip() and
+            not any(ch in v for ch in "\r\n,，") for v in values):
+        raise ValueError("别名不能为空，多个别名请用逗号分隔")
+    return list(dict.fromkeys(v.strip() for v in values))
+
+
 class SecurityQA(BaseModel):
     question: str = ""
     answer: str = ""
@@ -66,6 +76,8 @@ class AccountEntry(BaseModel):
     expires_on: str = ""
     url: str = ""
     origins: List[str] = Field(default_factory=list)
+    aliases: List[str] = Field(default_factory=list)
+    status: str = "active"
     security_questions: List[SecurityQA] = Field(default_factory=list)
     totp_secret: str = ""
     two_fa_recovery: str = ""

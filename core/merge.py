@@ -78,6 +78,16 @@ def merge_entries(
             if chosen:
                 result.append(chosen.model_copy(deep=True))
             continue
+        # Moving to the bin is still a deletion for the other device's pending edits.
+        if before.status != "trash" and (l.status == "trash") != (r.status == "trash"):
+            left_deleted = l.status == "trash"
+            survivor = theirs if left_deleted else ours
+            if changed_fields(before, survivor):
+                take_right = use_remote(b, "entry", "删除与编辑冲突", "原记录",
+                                        None if left_deleted else "保留本地修改",
+                                        "保留外部修改" if left_deleted else None)
+                result.append((r if take_right else l).model_copy(deep=True))
+                continue
         if not changed_fields(before, ours):
             result.append(r.model_copy(deep=True))
             continue
@@ -97,7 +107,7 @@ def merge_entries(
             if rotating and key in ("password", "pending_password", "password_changed_at"):
                 continue
             a, x, y = (getattr(e, key) for e in (before, ours, theirs))
-            if key in ("tags", "origins"):
+            if key in ("tags", "origins", "aliases"):
                 removed = (set(a) - set(x)) | (set(a) - set(y))
                 setattr(merged, key, [t for t in dict.fromkeys([*x, *y]) if t not in removed])
             elif key in ("private_fields", "custom_fields"):

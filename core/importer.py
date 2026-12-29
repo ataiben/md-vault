@@ -12,7 +12,7 @@ from core.health import parse_password_date, scan_plaintext_notes_risks
 from core.history import FIELD_LABELS, changed_fields
 from core.markdown_codec import validate_custom_fields
 from core.models import (
-    PRIVATE_NOTE, AccountEntry, SecurityQA, now_timestamp, validate_expiry_date, validate_private_fields,
+    PRIVATE_NOTE, AccountEntry, SecurityQA, now_timestamp, validate_aliases, validate_expiry_date, validate_private_fields,
 )
 from core.totp import parse_totp_config
 
@@ -33,6 +33,7 @@ CSV_EXPORT_COLUMNS = [
     "two_fa_recovery",
     "notes",
     "md_vault_origins",
+    "md_vault_aliases",
     "md_vault_custom_fields",
     "md_vault_security_questions",
     "md_vault_private_fields",
@@ -88,7 +89,7 @@ def _detect_source_format(headers_lower: Set[str]) -> str:
     return "通用 CSV"
 
 
-def _login_key(entry: AccountEntry) -> Tuple[str, str]:
+def login_key(entry: AccountEntry) -> Tuple[str, str]:
     host = _infer_platform_from_url(entry.url)
     return (host or entry.title.casefold(), entry.username.casefold())
 
@@ -97,7 +98,7 @@ def _row_key(entry: AccountEntry) -> tuple:
     # Preserve different recovery codes and notes even if the basic login is identical.
     return (entry.title, entry.platform, entry.username, entry.password, entry.url, entry.category,
             entry.phone, entry.recovery_email, entry.login_via, entry.expires_on,
-            tuple(entry.tags), tuple(entry.origins), entry.favorite, entry.notes, entry.password_changed_at,
+            tuple(entry.tags), tuple(entry.origins), tuple(entry.aliases), entry.favorite, entry.notes, entry.password_changed_at,
             entry.totp_secret, entry.two_fa_recovery, tuple(sorted(entry.private_fields.items())),
             tuple(sorted(entry.custom_fields.items())), tuple((q.question, q.answer) for q in entry.security_questions))
 
@@ -164,7 +165,7 @@ def parse_imported_csv(
 
     known = [*existing_entries, *existing_plain_entries]
     seen_rows = {_row_key(e) for e in known}
-    by_login = {_login_key(e): e for e in known}
+    by_login = {login_key(e): e for e in known}
     rows = []
     imported: List[AccountEntry] = []
     skipped_duplicates = 0
@@ -278,6 +279,7 @@ def parse_imported_csv(
         try:
             expires_on = validate_expiry_date(_pick_col(row_lower, ("expires_on", "凭据到期日", "到期日期")))
             origins = validate_origins(json.loads(row_lower.get("md_vault_origins") or "[]"))
+            aliases = validate_aliases(json.loads(row_lower.get("md_vault_aliases") or "[]"))
         except ValueError as exc:
             raise ValueError(f"CSV 第 {reader.line_num} 行的{exc}") from exc
         changed = _pick_col(row_lower, ("password_changed_at", "密码变更时间"))
@@ -291,7 +293,7 @@ def parse_imported_csv(
             phone=_pick_col(row_lower, ("phone", "绑定手机", "手机号")),
             recovery_email=_pick_col(row_lower, ("recovery_email", "辅助邮箱")),
             login_via=_pick_col(row_lower, ("login_via", "第三方登录")),
-            expires_on=expires_on, origins=origins,
+            expires_on=expires_on, origins=origins, aliases=aliases,
             password_changed_at=(changed or None) if password else None,
             updated_at=_pick_col(row_lower, ("updated_at", "更新日期")) or now_timestamp(),
         )
@@ -299,14 +301,14 @@ def parse_imported_csv(
             if "\n" in getattr(entry, attr) or "\r" in getattr(entry, attr):
                 raise ValueError(f"CSV 第 {reader.line_num} 行的 {attr} 列不能包含换行")
         key = _row_key(entry)
-        login = _login_key(entry)
+        login = login_key(entry)
         existing = by_login.get(login)
         kind = "duplicate" if key in seen_rows else "conflict" if existing else "new"
         rows.append({
             "id": entry.id, "line": reader.line_num, "title": title, "username": username,
             "category": category, "kind": kind, "protected_notes": protect_notes,
             "has_private_fields": bool(private_fields),
-            "origins": origins,
+            "origins": origins, "aliases": aliases,
             "different": [FIELD_LABELS[k] for k in changed_fields(existing, entry)] if kind == "conflict" else [],
         })
         if kind == "duplicate":
@@ -353,6 +355,7 @@ def export_entries_to_csv(plain_entries: Iterable[AccountEntry]) -> str:
                 "totp_secret": ent.totp_secret,
                 "url": ent.url,
                 "md_vault_origins": json.dumps(ent.origins) if ent.origins else "",
+                "md_vault_aliases": json.dumps(ent.aliases, ensure_ascii=False) if ent.aliases else "",
                 "phone": ent.phone,
                 "recovery_email": ent.recovery_email,
                 "login_via": ent.login_via,

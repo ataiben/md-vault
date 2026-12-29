@@ -46,6 +46,7 @@ def main() -> int:
         "--specpath", str(work_dir),
         "--workpath", str(work_dir / "work"),
         "--windowed",
+        "--collect-data", "pypinyin",
         "--name",
         "MD-Vault",
         "--add-data",

@@ -62,9 +62,11 @@ from core.models import (
     VaultHeader,
     generate_entry_id,
     now_timestamp,
+    validate_aliases,
     validate_expiry_date,
     validate_private_fields,
 )
+from core.organization import compare_accounts, duplicate_groups, phonetic_terms
 from core.password_gen import generate_password
 from core.storage import ExternalConflictError, VaultStorage
 from core.qr import decode_totp_image
@@ -161,6 +163,8 @@ class VaultApi:
         self._browser_link: Optional[BrowserLink] = None
         self._backup_preview: Optional[BackupPreview] = None
         self._csv_preview = None
+        self._undo = None
+        self._duplicate_preview = None
         self._clipboard_timer: Optional[threading.Timer] = None
         self._clipboard_owner = None
         self._latest_update_info: Optional[Dict[str, Any]] = None
@@ -435,6 +439,7 @@ class VaultApi:
         self._storage.write_markdown(
             dumps_vault(candidate_doc), expected_revision=revision, sealed_backup=backup
         )
+        self._undo = self._duplicate_preview = None
         self._doc = candidate_doc
         self._base_doc = candidate_doc.model_copy(deep=True)
         return backup is not None
@@ -444,10 +449,18 @@ class VaultApi:
             raise CryptoError("密码库尚未解锁")
 
         # On-demand (lazy) decryption: expose only metadata + presence flags to list/DOM state
-        redacted_entries = [redact_entry_for_list(e, crypto=self._crypto) for e in self._doc.entries]
+        active = [e for e in self._doc.entries if e.status == "active"]
+        redacted_entries = [
+            {**redact_entry_for_list(e, crypto=self._crypto), "phonetic": phonetic_terms(e)}
+            for e in active
+        ]
+        inactive = [
+            e.model_dump(include={"id", "status", "title", "username", "category", "platform", "updated_at"})
+            for e in self._doc.entries if e.status != "active"
+        ]
         # Collect tag frequency preserving appearance order
         tag_counts: Dict[str, int] = {}
-        for e in self._doc.entries:
+        for e in active:
             for t in e.tags:
                 tag_counts[t] = tag_counts.get(t, 0) + 1
 
@@ -469,6 +482,8 @@ class VaultApi:
             "updated_at": self._doc.header.updated_at,
             "categories": categories,
             "entries": redacted_entries,
+            "inactive": inactive,
+            "duplicate_groups": duplicate_groups(active),
             "tag_counts": tag_counts,
             "saved_tags": dict(self._doc.header.saved_tags or {}),
             "auto_sealed": auto_sealed,
@@ -759,6 +774,7 @@ class VaultApi:
             self._base_doc = None
             self._backup_preview = None
             self._csv_preview = None
+            self._undo = self._duplicate_preview = None
             return self.get_status()
 
     def reload_from_disk(self) -> Dict[str, Any]:
@@ -779,6 +795,7 @@ class VaultApi:
                     )
                 else:
                     self._storage.accept_revision(revision)
+                self._undo = self._duplicate_preview = None
                 self._doc = doc
                 self._base_doc = doc.model_copy(deep=True)
                 return self._serialize_unlocked_state(auto_sealed=was_sealed)
@@ -889,7 +906,7 @@ class VaultApi:
             return None
         target = (entry_id or "").strip()
         for ent in self._doc.entries:
-            if ent.id == target:
+            if ent.id == target and ent.status == "active":
                 return ent
         return None
 
@@ -1158,7 +1175,7 @@ class VaultApi:
             if self._doc is None or self._crypto is None:
                 return {"ok": False, "error": "密码库已锁定"}
             candidate = self._doc.model_copy(deep=True)
-            entry = next((e for e in candidate.entries if e.id == entry_id), None)
+            entry = next((e for e in candidate.entries if e.id == entry_id and e.status == "active"), None)
             if entry is None:
                 return {"ok": False, "error": "未找到对应账号"}
             try:
@@ -1290,7 +1307,10 @@ class VaultApi:
             )
 
             previous = candidate_doc.entries[existing_idx] if existing_idx is not None else None
+            if previous and previous.status != "active":
+                return {"ok": False, "error": "此账号已移出使用列表，请先恢复账号"}
             try:
+                plain_entry.aliases = validate_aliases(payload.get("aliases", previous.aliases if previous else []))
                 plain_entry.origins = validate_origins(payload.get("origins", previous.origins if previous else []))
             except ValueError as exc:
                 return {"ok": False, "error_field": "origins", "error": str(exc)}
@@ -1367,7 +1387,7 @@ class VaultApi:
             if removed.intersection(added):
                 return {"ok": False, "error": "同一标签不能同时添加和移除"}
             selected = set(entry_ids)
-            if len(selected) != len(entry_ids) or not selected.issubset({e.id for e in self._doc.entries}):
+            if len(selected) != len(entry_ids) or not selected.issubset({e.id for e in self._doc.entries if e.status == "active"}):
                 return {"ok": False, "error": "批量选择已失效，请重新选择账号"}
             candidate = self._doc.model_copy(deep=True)
             count = 0
@@ -1384,31 +1404,140 @@ class VaultApi:
                 count += 1
             if not count:
                 return {"ok": False, "error": "当前选择没有需要修改的内容"}
+            result = self._commit_organization(candidate, conflict_mode)
+            if result["ok"]:
+                result["changed_count"] = count
+            return result
+
+    def _commit_organization(
+        self, candidate: VaultDocument, conflict_mode: ConflictMode = "abort", *, reversible: bool = True
+    ) -> Dict[str, Any]:
+        before = self._doc
+        try:
+            sealed = self._commit_doc_mutation(candidate, conflict_mode)
+        except ExternalConflictError as exc:
+            return self._conflict_error_response(exc)
+        except (OSError, ValueError, CryptoError) as exc:
+            return {"ok": False, "error": f"整理账号失败：{exc}"}
+        result = self._serialize_unlocked_state(sealed)
+        # Reverting a merge would also revert the other device's work.
+        if reversible and conflict_mode == "abort":
+            token = uuid4().hex
+            self._undo = (token, time.monotonic() + 15, self._doc, before)
+            result["undo_id"] = token
+        return result
+
+    def undo_organization(self, undo_id: str) -> Dict[str, Any]:
+        with self._lock:
+            if (not self._undo or self._undo[0] != undo_id or self._undo[1] < time.monotonic()
+                    or self._undo[2] is not self._doc):
+                return {"ok": False, "error": "撤销已过期或密码库有新的修改"}
+            previous = self._undo[3].model_copy(deep=True)
+            previous.header.vault_version = self._doc.header.vault_version
+            previous.header.verifier = self._doc.header.verifier
+            return self._commit_organization(previous, reversible=False)
+
+    def unify_platform(self, entry_ids: List[str], name: str) -> Dict[str, Any]:
+        with self._lock:
+            if self._doc is None:
+                return {"ok": False, "error": "密码库已锁定"}
+            selected = set(entry_ids)
+            candidate = self._doc.model_copy(deep=True)
+            group = [e for e in candidate.entries if e.id in selected and e.status == "active"]
+            if len(group) != len(entry_ids) or not name or name not in {e.platform for e in group}:
+                return {"ok": False, "error": "账号或平台名称有变化，请重新检查"}
+            providers = {}
+            for entry in group:
+                if entry.platform == name:
+                    continue
+                if entry.username:
+                    key = f"{entry.platform} · {entry.username}".lower()
+                    providers[key] = f"{name} · {entry.username}"
+                entry.platform = name
+                entry.updated_at = now_timestamp()
+            for entry in candidate.entries:
+                key = entry.login_via.lower()
+                if entry.status == "active" and key in providers:
+                    entry.login_via = providers[key]
+                    entry.updated_at = now_timestamp()
+            return self._commit_organization(candidate)
+
+    def preview_duplicate(self, left_id: str, right_id: str) -> Dict[str, Any]:
+        with self._lock:
+            self._duplicate_preview = None
+            a, b = self._find_entry(left_id), self._find_entry(right_id)
+            if not a or not b:
+                return {"ok": False, "error": "请解锁密码库并重新选择账号"}
             try:
-                sealed = self._commit_doc_mutation(candidate, conflict_mode)
-            except ExternalConflictError as exc:
-                return self._conflict_error_response(exc)
-            except (OSError, ValueError, CryptoError) as exc:
-                return {"ok": False, "error": f"批量整理失败: {exc}"}
-            return {**self._serialize_unlocked_state(sealed), "changed_count": count}
+                fields, _ = compare_accounts(
+                    decrypt_entry_for_view(a, self._crypto), decrypt_entry_for_view(b, self._crypto)
+                )
+            except (CryptoError, ValueError) as exc:
+                return {"ok": False, "error": str(exc)}
+            token = uuid4().hex
+            self._duplicate_preview = (token, self._doc, left_id, right_id)
+            return {"ok": True, "preview_id": token, "fields": fields}
+
+    def merge_duplicate(self, preview_id: str, choices: Dict[str, str]) -> Dict[str, Any]:
+        with self._lock:
+            preview = self._duplicate_preview
+            if not preview or preview[0] != preview_id or preview[1] is not self._doc:
+                return {"ok": False, "error": "账号已变化，请重新对比"}
+            if not isinstance(choices, dict):
+                return {"ok": False, "error": "请逐项选择要保留的内容"}
+            _, _, left_id, right_id = preview
+            candidate = self._doc.model_copy(deep=True)
+            indices = {e.id: i for i, e in enumerate(candidate.entries)}
+            a = candidate.entries[indices[left_id]]
+            b = candidate.entries[indices[right_id]]
+            try:
+                _, merged = compare_accounts(
+                    decrypt_entry_for_view(a, self._crypto), decrypt_entry_for_view(b, self._crypto), choices
+                )
+                merged.updated_at = b.updated_at = now_timestamp()
+                b.status = "trash"
+                candidate.entries[indices[left_id]] = encrypt_entry_for_storage(merged, self._crypto)
+                self._merge_tags_into_saved(candidate, merged.category, merged.tags)
+            except (CryptoError, ValueError) as exc:
+                return {"ok": False, "error": str(exc)}
+            return self._commit_organization(candidate)
 
     def delete_entry(self, entry_id: str, conflict_mode: ConflictMode = "abort") -> Dict[str, Any]:
-        """Delete an account entry by ID."""
+        """Move a record to the recycle bin. Purging is a separate, explicit operation."""
+        return self.move_accounts([entry_id], "trash", conflict_mode)
+
+    def move_accounts(
+        self, entry_ids: List[str], destination: str, conflict_mode: ConflictMode = "abort"
+    ) -> Dict[str, Any]:
         with self._lock:
-            if self._doc is None or self._crypto is None or not self._crypto.is_unlocked:
+            if self._doc is None:
                 return {"ok": False, "error": "密码库已锁定"}
-            candidate_doc = self._doc.model_copy(deep=True)
-            before = len(candidate_doc.entries)
-            candidate_doc.entries = [e for e in candidate_doc.entries if e.id != entry_id]
-            if len(candidate_doc.entries) == before:
-                return {"ok": False, "error": "未找到要删除的账号记录"}
-            try:
-                was_sealed = self._commit_doc_mutation(candidate_doc, conflict_mode=conflict_mode)
-            except ExternalConflictError as exc:
-                return self._conflict_error_response(exc)
-            except Exception as exc:
-                return {"ok": False, "error": f"删除失败: {exc}"}
-            return self._serialize_unlocked_state(auto_sealed=was_sealed)
+            if destination not in ("active", "archived", "closed", "trash"):
+                return {"ok": False, "error": "未知的账号状态"}
+            candidate = self._doc.model_copy(deep=True)
+            ids = set(entry_ids)
+            chosen = [e for e in candidate.entries if e.id in ids]
+            if not chosen or len(chosen) != len(entry_ids):
+                return {"ok": False, "error": "所选账号已变化，请重新选择"}
+            for entry in chosen:
+                if entry.status == destination or (entry.status != "active" and destination != "active"):
+                    return {"ok": False, "error": "账号状态已变化，请先恢复或重新选择"}
+                if entry.pending_password and destination != "active":
+                    return {"ok": False, "error": "所选账号有待确认密码，请先完成或放弃改密"}
+                entry.status = destination
+                entry.updated_at = now_timestamp()
+            return self._commit_organization(candidate, conflict_mode)
+
+    def purge_trash_entry(self, entry_id: str) -> Dict[str, Any]:
+        with self._lock:
+            if self._doc is None:
+                return {"ok": False, "error": "密码库已锁定"}
+            candidate = self._doc.model_copy(deep=True)
+            entry = next((e for e in candidate.entries if e.id == entry_id and e.status == "trash"), None)
+            if not entry:
+                return {"ok": False, "error": "这条记录已不在回收站中"}
+            candidate.entries.remove(entry)
+            return self._commit_organization(candidate, reversible=False)
 
     def toggle_favorite(self, entry_id: str, conflict_mode: ConflictMode = "abort") -> Dict[str, Any]:
         """Toggle favorite star on an account entry."""
@@ -1485,13 +1614,7 @@ class VaultApi:
                 old_tags = candidate_doc.header.saved_tags.pop(old_c)
                 self._merge_tags_into_saved(candidate_doc, new_c, old_tags)
 
-            try:
-                was_sealed = self._commit_doc_mutation(candidate_doc, conflict_mode=conflict_mode)
-            except ExternalConflictError as exc:
-                return self._conflict_error_response(exc)
-            except Exception as exc:
-                return {"ok": False, "error": f"重命名分类失败: {exc}"}
-            return self._serialize_unlocked_state(auto_sealed=was_sealed)
+            return self._commit_organization(candidate_doc, conflict_mode)
 
     def delete_category(
         self, name: str, move_to: str = "未分类", conflict_mode: ConflictMode = "abort"
@@ -1521,13 +1644,7 @@ class VaultApi:
                 if has_entries:
                     self._merge_tags_into_saved(candidate_doc, fallback, moved_tags)
 
-            try:
-                was_sealed = self._commit_doc_mutation(candidate_doc, conflict_mode=conflict_mode)
-            except ExternalConflictError as exc:
-                return self._conflict_error_response(exc)
-            except Exception as exc:
-                return {"ok": False, "error": f"移除分类失败: {exc}"}
-            return self._serialize_unlocked_state(auto_sealed=was_sealed)
+            return self._commit_organization(candidate_doc, conflict_mode)
 
     def add_saved_tag(
         self, category: str, tag: str, conflict_mode: ConflictMode = "abort"
@@ -1662,6 +1779,7 @@ class VaultApi:
 
             old_salt = self._doc.header.salt
             old_engine = self._crypto
+            self._undo = self._duplicate_preview = None
             self._doc = next_doc
             self._base_doc = next_doc.model_copy(deep=True)
             self._crypto = new_engine
@@ -1682,7 +1800,7 @@ class VaultApi:
                 return {"ok": False, "error": "密码库已锁定"}
             try:
                 plain_entries = [
-                    decrypt_entry_for_view(e, self._crypto) for e in self._doc.entries
+                    decrypt_entry_for_view(e, self._crypto) for e in self._doc.entries if e.status == "active"
                 ]
                 report = audit_vault_health(plain_entries, stale_days=max(30, int(stale_days)))
                 return {"ok": True, "report": report}
@@ -1698,7 +1816,8 @@ class VaultApi:
             try:
                 parsed = parse_imported_csv(
                     csv_text, default_category=default_category,
-                    existing_entries=(decrypt_entry_for_view(e, self._crypto) for e in self._doc.entries),
+                    existing_entries=(decrypt_entry_for_view(e, self._crypto) for e in self._doc.entries
+                                      if e.status == "active"),
                 )
             except (ValueError, csv.Error, CryptoError) as exc:
                 return {"ok": False, "error": f"解析 CSV 失败: {exc}"}
@@ -1825,7 +1944,7 @@ class VaultApi:
             except CryptoError as exc:
                 return {"ok": False, "error": f"加密校验失败: {exc}"}
 
-            plain_entries = [decrypt_entry_for_view(e, self._crypto) for e in self._doc.entries]
+            plain_entries = [decrypt_entry_for_view(e, self._crypto) for e in self._doc.entries if e.status == "active"]
             csv_text = export_entries_to_csv(plain_entries)
             return {
                 "ok": True,
