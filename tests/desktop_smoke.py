@@ -259,7 +259,9 @@ def test_desktop_workflow(tmp_path: Path):
             js("document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}))")
             assert not js("!!el('quick-query')")
             assert js("window.onBrowserSearch('https://new.test:9443')")
-            assert js("!!el('site-empty') && !el('site-entry') && !el('quick-query')")
+            assert js("!!el('site-empty') && !!el('site-entry') && !el('quick-query')")
+            js("el('site-account-filter').value='Sample'; el('site-account-filter').dispatchEvent(new Event('input'))")
+            assert js("el('site-entry').options.length===2 && el('site-entry').options[1].textContent.includes('Sample')")
             js("el('modal-footer').querySelector('.btn-primary').click()")
             assert js("el('field-url').value === 'https://new.test:9443' && !el('field-id').value")
             js("el('btn-cancel-edit').click()")
@@ -361,6 +363,7 @@ def test_desktop_workflow(tmp_path: Path):
             finally:
                 window.create_file_dialog = picker
             assert js("window.onBrowserSearch('https://new.test:9443')")
+            js("el('site-account-filter').value='CSV demo'; el('site-account-filter').dispatchEvent(new Event('input'))")
             assert js("el('site-entry').options.length === 2 && el('site-link').disabled")
             js("el('site-entry').selectedIndex=1; el('site-entry').dispatchEvent(new Event('change'))")
             js("el('site-link').click()")

@@ -28,6 +28,7 @@ class _WindowsControls:
         from System import Action
 
         self.window = window
+        self.normal_layout = None
         self.on_background = on_background
         self.quit_app = quit_app
         self.tray = None
@@ -98,6 +99,39 @@ class _WindowsControls:
             raise OSError(f"无法将窗口收至系统托盘：{exc}") from exc
         self.on_background()
 
+    def compact(self, enable: bool):
+        from System import Action
+        from System.Drawing import Rectangle, Size
+        from System.Windows.Forms import FormWindowState, Screen
+
+        def resize():
+            if enable == (self.normal_layout is not None):
+                return
+            form = self.window.native
+            if enable:
+                previous = form.WindowState
+                area = Screen.FromControl(form).WorkingArea
+                form.WindowState = FormWindowState.Normal
+                self.normal_layout = (previous, form.MinimumSize, form.Bounds, form.TopMost, form.MaximizeBox)
+                scale = form.MinimumSize.Width / self.window.min_size[0]
+                form.MaximizeBox = False
+                form.MinimumSize = Size(int(400 * scale), int(358 * scale))
+                width = int(476 * scale)
+                height = min(area.Height, int(448 * scale))
+                form.Bounds = Rectangle(area.Right - width - 18, area.Top + (area.Height - height) // 2, width, height)
+                form.TopMost = True
+            else:
+                previous, minimum, bounds, top, maximize = self.normal_layout
+                self.normal_layout = None
+                form.TopMost = top
+                form.MaximizeBox = maximize
+                form.MinimumSize = minimum
+                form.Bounds = bounds
+                if form.WindowState != FormWindowState.Minimized:
+                    form.WindowState = previous
+
+        self.window.native.Invoke(Action(resize))
+
     def _on_closed(self, sender, event):
         self._dispose_tray()
 
@@ -141,6 +175,7 @@ def on_mac_main_thread(fn):
 class _MacControls:
     def __init__(self, window):
         self.window = window
+        self.normal_layout = None
         on_mac_main_thread(self._attach)
 
     def _attach(self):
@@ -160,6 +195,32 @@ class _MacControls:
         self.target.window = self.window
         self.button.setAction_(b"requestClose:")
         self.button.setTarget_(self.target)
+
+    def compact(self, enable: bool):
+        from AppKit import NSFloatingWindowLevel, NSMakeRect, NSMakeSize, NSWindowStyleMaskFullScreen
+
+        def resize():
+            if enable == (self.normal_layout is not None):
+                return
+            native = self.window.native
+            if enable:
+                if native.styleMask() & NSWindowStyleMaskFullScreen:
+                    raise OSError("请先退出全屏，再打开置顶小窗。")
+                self.normal_layout = (native.minSize(), native.frame(), native.level())
+                area = native.screen().visibleFrame()
+                native.setMinSize_(NSMakeSize(400, 358))
+                frame = NSMakeRect(area.origin.x + area.size.width - 494,
+                                   area.origin.y + (area.size.height - 448) / 2, 476, 448)
+                native.setFrame_display_(frame, True)
+                native.setLevel_(NSFloatingWindowLevel)
+            else:
+                minimum, frame, level = self.normal_layout
+                self.normal_layout = None
+                native.setLevel_(level)
+                native.setMinSize_(minimum)
+                native.setFrame_display_(frame, True)
+
+        on_mac_main_thread(resize)
 
     def background(self):
         self.window.minimize()

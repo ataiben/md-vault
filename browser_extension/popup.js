@@ -52,10 +52,10 @@ async function send(request) {
   try {
     const reply = await chrome.runtime.sendNativeMessage("io.github.ataiben.mdvault", request);
     const messages = {
-      connected: "已连接。关闭桌面端的设置窗口，解锁后即可在 HTTPS 网页查找。",
-      opened: "请在 MD-Vault 中核对站点并选择账号。",
+      connected: "已连接。关闭桌面端的设置窗口，即可在 HTTPS 登录页查找。",
+      opened: "已转到 MD-Vault。请在桌面端核对站点，按提示解锁或选择账号。",
       unavailable: request.action === "ping" ? "未联系到客户端。请启动 MD-Vault 后重试。" :
-        "请打开并解锁 MD-Vault，关闭客户端里的弹窗后重试。",
+        "请启动 MD-Vault，关闭客户端里的其他弹窗后重试。",
       unpaired: "未配对。请复制扩展 ID，在桌面端选择当前浏览器并配对。",
       invalid: "请求未被接受，请检查客户端和扩展是否已更新。",
     };

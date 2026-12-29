@@ -368,6 +368,19 @@
               </div>
             </div>
 
+            <details class="other-sites" id="other-sites">
+              <summary>关联其他登录站点 <span id="origin-count"></span></summary>
+              <p class="quick-hint">浏览器只匹配你确认的 HTTPS 站点。路径会被忽略，不会自动关联子域名。</p>
+              <div id="origin-list"></div>
+              <div class="browser-row">
+                <input type="text" id="field-origin" autocomplete="off" spellcheck="false"
+                  aria-label="其他登录站点" placeholder="粘贴网址，如 https://login.example.org">
+                <button type="button" class="btn btn-ghost btn-sm" id="add-origin">添加站点</button>
+              </div>
+              <p class="quick-hint" id="origin-preview" role="status"></p>
+              <p class="quick-hint" id="origin-upgrade"></p>
+            </details>
+
             <div class="form-grid-2">
               <div class="form-group">
                 <label for="field-login-via">第三方登录（明文）</label>

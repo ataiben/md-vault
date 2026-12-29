@@ -87,9 +87,9 @@ def merge_entries(
         merged = l.model_copy(deep=True)
         for key, label in FIELD_LABELS.items():
             a, x, y = (getattr(e, key) for e in (before, ours, theirs))
-            if key == "tags":
+            if key in ("tags", "origins"):
                 removed = (set(a) - set(x)) | (set(a) - set(y))
-                merged.tags = [t for t in dict.fromkeys([*x, *y]) if t not in removed]
+                setattr(merged, key, [t for t in dict.fromkeys([*x, *y]) if t not in removed])
             elif key in ("private_fields", "custom_fields"):
                 dest = getattr(merged, key)
                 for name in dict.fromkeys([*x, *y]):

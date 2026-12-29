@@ -1,0 +1,110 @@
+"""Explicit WebView desktop journeys with an isolated vault, never the personal clipboard."""
+from __future__ import annotations
+
+import json
+import secrets
+import sys
+import time
+from concurrent.futures import Future
+from pathlib import Path
+
+import webview
+
+from core.api import VaultApi
+
+
+def _login(js, wait, api, clipboard, login):
+    js("el('btn-quick-key').click(); el('continuous-login').click(); el('modal-footer').lastChild.click()")
+    wait("!el('continuous-login')")
+    assert api.get_status()["continuous_login"]
+    js("window.onGlobalSearch(); el('quick-query').value='Sample'; el('quick-query').dispatchEvent(new Event('input'))")
+    js("document.querySelector('.quick-action[data-key=U]').click()")
+    wait("!el('quick-query')")
+    assert clipboard[-1] == "demo@example.org"
+    js("window.onGlobalSearch()")
+    assert js("el('quick-query').value==='Sample' && el('quick-status').textContent.includes('下一步复制密码')")
+    js("document.querySelector('.quick-action[data-key=Enter]').click()")
+    wait("!el('quick-query')")
+    assert clipboard[-1] == login
+    js("window.onGlobalSearch()")
+    assert js("!el('quick-query').value")
+    js("el('btn-modal-close').click()")
+    assert js("window.onBrowserSearch('https://login.example.org')")
+    js("el('site-entry').selectedIndex=1; el('site-entry').dispatchEvent(new Event('change')); el('site-link').click()")
+    wait("el('origin-list').children.length===1")
+    assert js("el('field-url').value==='https://example.org/signin' && !!el('origin-upgrade').textContent")
+    js("el('entry-editor').requestSubmit()")
+    wait("el('quick-results')?.children.length===1")
+    assert js("el('site-origin').textContent.includes('login.example.org')")
+    assert api.get_vault_data()["entries"][0]["origins"] == ["https://login.example.org"]
+    window = api._window
+    if sys.platform == "win32":
+        original = window.native.Bounds
+    js("el('quick-pin').click()")
+    wait("!el('quick-pin').disabled && innerWidth<560")
+    if sys.platform == "win32":
+        assert window.native.TopMost and window.native.Width < original.Width
+    assert js("document.body.classList.contains('login-mini')")
+    assert js("el('modal-card').scrollWidth<=innerWidth && el('modal-footer').getBoundingClientRect().bottom<=innerHeight+1")
+    js("document.querySelector('.quick-action[data-key=U]').click()")
+    wait("el('quick-status').textContent.includes('账号已复制')")
+    js("el('quick-pin').click()")
+    wait("!el('quick-pin').disabled && el('quick-pin').getAttribute('aria-pressed')==='false'")
+    if sys.platform == "win32":
+        assert not window.native.TopMost and window.native.Bounds.Equals(original)
+        # WebView2 applies the second size change on the next visible frame.
+        window.move(-16000, -16000)
+        window.show()
+    wait("!el('quick-pin').disabled && innerWidth>800")
+    assert js("el('quick-results').children.length===1")
+    js("el('btn-modal-close').click()")
+
+
+def test_user_journeys(tmp_path):
+    api = VaultApi(tmp_path)
+    api._storage.set_auto_check_updates(False)
+    master = secrets.token_urlsafe(27) + "uH6!"
+    login = secrets.token_urlsafe()
+    assert api.create_vault(master, "Journey", False)["ok"]
+    assert api.save_entry(dict(title="Sample", username="demo@example.org", url="https://example.org/signin",
+                               password=login))["ok"]
+    api.lock_vault()
+    clipboard = []
+    api._set_clipboard_text = lambda value, sensitive: clipboard.append(value)
+    api._get_clipboard_text = lambda: clipboard[-1]
+    page = Path(__file__).resolve().parents[1] / "ui" / "index.html"
+    window = webview.create_window("Journey", str(page), js_api=api, hidden=True, focus=False, width=940, height=600,
+                                   min_size=(940, 600))
+    api._bind_window(window)
+    result = Future()
+
+    def exercise():
+        js = window.evaluate_js
+
+        def wait(expr):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if js(expr):
+                    return
+                time.sleep(0.06)
+            raise AssertionError(f"UI timed out waiting for {expr}")
+
+        def unlock():
+            js("el('unlock-password').value=" + json.dumps(master) + ";el('unlock-form').requestSubmit()")
+            wait("!!el('btn-detail-edit')")
+
+        try:
+            assert window.events.loaded.wait(15)
+            js("window.el=id=>document.getElementById(id);void 0")
+            wait("el('quick-key').textContent.length>0")
+            unlock()
+            _login(js, wait, api, clipboard, login)
+            result.set_result(True)
+        except BaseException as exc:
+            result.set_exception(exc)
+        finally:
+            api.quit_app()
+
+    webview.start(exercise, private_mode=True)
+    api._shutdown()
+    assert result.result(timeout=2)

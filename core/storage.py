@@ -112,8 +112,15 @@ class VaultStorage:
     def global_search_enabled(self) -> bool:
         return self._read_prefs().get("global_search_enabled") is True
 
-    def set_quick_search_shortcut(self, shortcut: str, global_enabled: bool) -> None:
-        self._write_prefs({"quick_search_shortcut": shortcut, "global_search_enabled": global_enabled})
+    @property
+    def continuous_login(self) -> bool:
+        return self._read_prefs().get("continuous_login") is True
+
+    def set_quick_search_shortcut(self, shortcut: str, global_enabled: bool, continuous: bool) -> None:
+        self._write_prefs({
+            "quick_search_shortcut": shortcut, "global_search_enabled": global_enabled,
+            "continuous_login": continuous,
+        })
         if self.quick_search_shortcut != shortcut or self.global_search_enabled != global_enabled:
             raise OSError("无法保存快捷键，请检查 .vault_prefs.json 写入权限")
 

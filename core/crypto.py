@@ -13,7 +13,8 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 VERIFIER_PLAINTEXT = "MD_VAULT_VERIFIER_OK_V1"
 # Released clients that cannot rotate private fields must reject these vaults.
 PRIVATE_VERIFIER = "MD_VAULT_VERIFIER_PRIVATE_FIELDS"
-VALID_VERIFIERS = (VERIFIER_PLAINTEXT, PRIVATE_VERIFIER)
+ACCOUNT_VERIFIER = "MD_VAULT_VERIFIER_ACCOUNT_V4"
+VALID_VERIFIERS = (VERIFIER_PLAINTEXT, PRIVATE_VERIFIER, ACCOUNT_VERIFIER)
 VERIFIER_AAD = b"mdvault:header:verifier"
 DEFAULT_ITERATIONS = 600_000
 ENC_PATTERN = re.compile(r"^ENC\[(v1|v2):([A-Za-z0-9_\-=]+):([A-Za-z0-9_\-=]+)\]$")

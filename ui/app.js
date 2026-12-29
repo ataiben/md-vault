@@ -17,6 +17,9 @@
     globalSearchEnabled: false,
     globalSearchSupported: false,
     globalSearchActive: false,
+    continuousLogin: false,
+    loginStep: null,
+    compactSupported: false,
     closeAction: "ask",
     closing: false,
     filterType: "all", // "all" | "favorite" | "health" | "category" | "expiry"
@@ -106,6 +109,7 @@
   let modalOpener = null;
 
   function openModal({ title, bodyHtml, footerButtons = [], wide = false }) {
+    restoreLoginWindow();
     state.viewRevision++;
     const card = $("modal-card");
     if ($("modal-overlay").classList.contains("hidden")) {
@@ -133,6 +137,7 @@
   }
 
   function closeModal(returnFocus = true) {
+    restoreLoginWindow();
     state.viewRevision++;
     if ($("csv-preview")) api().cancel_csv_import($("csv-preview").dataset.previewId);
     if ($("quick-query") && state.globalSearchActive) finishGlobalSearch(returnFocus !== false);
@@ -423,6 +428,8 @@
     $("field-2fa").value = "";
     $("login-options").replaceChildren();
     $("field-private-notes").value = "";
+    $("origin-list").replaceChildren();
+    $("field-origin").value = $("origin-preview").textContent = "";
     $("private-rows").replaceChildren();
     $("qa-rows-container").replaceChildren();
     $("totp-editor-preview").textContent = "";
@@ -687,6 +694,8 @@
       setCloseLabel(knownAction ? status.close_action : "ask");
       setQuickKey(status.quick_search_shortcut);
       state.globalSearchSupported = status.global_search_supported;
+      state.continuousLogin = status.continuous_login;
+      state.compactSupported = status.close_supported;
       state.globalSearchEnabled = status.global_search_enabled && state.globalSearchSupported;
       const registration = state.globalSearchEnabled && await api().set_quick_search_shortcut(quickKey, true);
       renderAuthStatus(status);
@@ -722,6 +731,7 @@
     state.tagCounts = {};
     state.entries = [];
     state.recentIds = [];
+    clearLoginStep();
     state.selectedContact = "";
     state.checkedBindings.clear();
     state.selectedId = null;
@@ -914,6 +924,7 @@
   }
 
   function chooseWindowAction(action, remember) {
+    clearLoginStep();
     $("close-dialog").close();
     const proceed = async () => {
       if (state.closing) return;
@@ -973,6 +984,10 @@
           <input id="global-search-enabled" type="checkbox" ${state.globalSearchEnabled ? "checked" : ""}>
           <span>启用全局快捷键（固定为 ${isMac ? "⌘ + ⌥ + K" : "Ctrl + Alt + K"}）<br>
           全局快捷键需要 MD-Vault 保持运行。关闭窗口时请选择「后台运行」。</span>
+        </label>
+        <label class="checkbox-row ${state.globalSearchSupported ? "" : "hidden"}">
+          <input id="continuous-login" type="checkbox" ${state.continuousLogin ? "checked" : ""}>
+          <span>连续登录<br>复制后返回原窗口。60 秒内再按全局快捷键，继续复制密码或动态码。</span>
         </label>`,
       footerButtons: [
         { label: "恢复默认", onClick: () => record("K") },
@@ -981,8 +996,11 @@
           if (!pending) return;
           const key = pending;
           const enabled = $("global-search-enabled").checked && state.globalSearchSupported;
-          const result = await api().set_quick_search_shortcut(key, enabled);
+          const continuous = $("continuous-login").checked;
+          const result = await api().set_quick_search_shortcut(key, enabled, continuous);
           if (result.ok) {
+            state.continuousLogin = continuous;
+            clearLoginStep();
             state.globalSearchEnabled = enabled;
             setQuickKey(key);
             if (input.isConnected) closeModal();
@@ -1017,7 +1035,7 @@
     if (!terms.length) return true;
     const text = [
       entry.title, entry.category, entry.platform, entry.username, entry.phone,
-      entry.recovery_email, entry.login_via, entry.expires_on, entry.url, entry.notes, ...(entry.tags || []),
+      entry.recovery_email, entry.login_via, entry.expires_on, entry.url, ...entry.origins, entry.notes, ...(entry.tags || []),
     ].join(" ").toLowerCase();
     return terms.every(term => text.includes(term));
   }
@@ -1078,8 +1096,8 @@
             <ol>
               <li><strong>在扩展里点「测试连接」</strong>
                 <p>测试只检查本机连接，不会发送网址。连接成功后，关闭此设置窗口。</p></li>
-              <li><strong>保持客户端解锁，在 HTTPS 登录页打开扩展</strong>
-                <p>核对网址，点「在桌面端查找账号」。账号的「登录网址」需与当前网站的域名和端口一致。</p></li>
+              <li><strong>保持客户端运行，在 HTTPS 登录页打开扩展</strong>
+                <p>核对网址，点「在桌面端查找账号」。锁定时可解锁后继续查找。未匹配时可选择已有账号，核对并保存新站点。</p></li>
             </ol>
             <div class="browser-row">
               <button type="button" class="btn btn-ghost btn-sm" id="update-extension">更新扩展文件</button>
@@ -1160,6 +1178,37 @@
     refresh();
   }
 
+  function clearLoginStep() {
+    clearTimeout(state.loginStep?.timer);
+    state.loginStep = null;
+  }
+
+  let compactChange = Promise.resolve();
+  function setCompactMode(enabled) {
+    document.body.classList.toggle("login-mini", enabled);
+    const pin = $("quick-pin");
+    if (pin) {
+      pin.setAttribute("aria-pressed", String(enabled));
+      pin.textContent = enabled ? "还原窗口" : "置顶小窗";
+    }
+    compactChange = compactChange.then(async () => {
+      const result = await api().set_login_window(enabled);
+      if (!result.ok) throw new Error(result.error);
+    }).catch(error => {
+      document.body.classList.remove("login-mini");
+      if (pin?.isConnected) {
+        pin.textContent = "置顶小窗";
+        pin.setAttribute("aria-pressed", "false");
+      }
+      showToast(error.message, "error");
+    });
+    return compactChange;
+  }
+
+  function restoreLoginWindow() {
+    if (document.body.classList.contains("login-mini")) setCompactMode(false);
+  }
+
   function finishGlobalSearch(returnFocus) {
     state.globalSearchActive = false;
     $("toast-container").querySelector('[data-group="unlock-hint"]')?.remove();
@@ -1203,12 +1252,15 @@
     }
   };
 
-  function matchesSite(url, origin) {
-    // Limit site suggestions to a single HTTPS origin. Paths and queries never reach the extension.
+  function matchesSite(entry, origin) {
+    return entry.origins.includes(origin) || siteOrigin(entry.url) === origin;
+  }
+
+  function siteOrigin(url) {
     if (!/^https:\/\//i.test(url) || /[\\\s]/.test(url)) return false;
     try {
       const parsed = new URL(url);
-      return !parsed.username && !parsed.password && parsed.origin === origin;
+      return !parsed.username && !parsed.password && parsed.port !== "0" && parsed.origin;
     } catch {
       return false;
     }
@@ -1224,6 +1276,7 @@
   }
 
   window.onBrowserSearch = function (origin) {
+    clearLoginStep();
     checkIdleAutoLock();
     if (state.lockingInProgress || $("close-dialog").open || $("code-dialog").open) return false;
     if (!isWorkspaceUnlocked()) {
@@ -1250,26 +1303,23 @@
     return !!$("site-origin");
   };
 
-  function openMissingSite(origin) {
-    const unlinked = state.entries.filter(entry => !entry.url);
+  function openMissingSite(origin, adding = false) {
+    const candidates = state.entries.filter(entry => !matchesSite(entry, origin));
     openModal({
-      title: "本站还没有匹配的账号",
+      title: adding ? "关联其他账号" : "本站还没有匹配的账号",
       wide: true,
       bodyHtml: `
         <div id="site-origin">当前站点 <bdi dir="ltr">${escapeHtml(origin)}</bdi></div>
         <div id="site-empty">
           <p>「登录网址」须使用 HTTPS，域名和端口都要一致。子域名也要相同。</p>
           <p>请先核对上方站点。预填的网址只有在你点击保存后才会写入密码库。</p>
-          ${unlinked.length ? `
-            <details>
-              <summary>给已有账号补填网址</summary>
-              <div class="browser-row">
-                <select id="site-entry" aria-label="选择还没有登录网址的账号">
-                  <option value="">选择还没有登录网址的账号</option>
-                </select>
-                <button class="btn btn-ghost" type="button" id="site-link" disabled>预填网址</button>
-              </div>
-            </details>` : ""}
+          ${candidates.length ? `
+            <input id="site-account-filter" aria-label="搜索已有账号" placeholder="搜索已有账号、平台或分类" autocomplete="off">
+            <div class="browser-row">
+              <select id="site-entry" aria-label="选择要关联的账号"></select>
+              <button class="btn btn-ghost" type="button" id="site-link" disabled>核对并编辑</button>
+            </div>
+            <p id="site-link-hint" class="quick-hint">已填写登录网址的账号会保留原网址，当前站点作为额外入口。</p>` : ""}
         </div>`,
       footerButtons: [
         { label: "关闭", onClick: closeModal },
@@ -1288,12 +1338,22 @@
       }
     }
 
-    if (unlinked.length) {
+    if (candidates.length) {
       const picker = $("site-entry");
-      for (const entry of unlinked) {
-        const label = [entry.title, entry.username, entry.category].filter(Boolean).join(" · ");
-        picker.add(new Option(label, entry.id));
+      const query = $("site-account-filter");
+      function choices() {
+        const terms = searchTerms(query.value);
+        const results = candidates.filter(e => matchesSearch(e, terms));
+        picker.replaceChildren(new Option(results.length ? "选择要关联的账号" : "没有匹配的账号", ""));
+        for (const entry of results) {
+          const label = [entry.title, entry.username, entry.category].filter(Boolean).join(" · ");
+          picker.add(new Option(label, entry.id));
+        }
+        $("site-link").disabled = true;
       }
+      query.addEventListener("input", choices);
+      choices();
+      query.focus();
       $("site-link").addEventListener("click", () => startEdit(picker.value));
       picker.addEventListener("change", () => { $("site-link").disabled = !picker.value; });
     }
@@ -1303,10 +1363,16 @@
     checkIdleAutoLock();
     if (!isWorkspaceUnlocked() || state.lockingInProgress || !$("modal-overlay").classList.contains("hidden")) return;
     closeSettingsPopover();
-    if (origin && !state.entries.some(entry => matchesSite(entry.url, origin))) {
+    if (origin && !state.entries.some(entry => matchesSite(entry, origin))) {
       return openMissingSite(origin);
     }
-    const singleUse = state.globalSearchActive;
+    const global = state.globalSearchActive;
+    const continuing = global && state.continuousLogin;
+    const resume = continuing && state.loginStep?.until > Date.now()
+      && state.entries.some(e => e.id === state.loginStep.id) ? state.loginStep : null;
+    clearLoginStep();
+    const returnAfterCopy = () => global && !document.body.classList.contains("login-mini");
+    const singleClickOpens = () => returnAfterCopy() && !continuing;
     const actions = [
       { key: "U", label: "复制账号", unavailable: "此记录未填写账号", available: e => e.username, run: e => api().copy_to_clipboard(e.username, 30, true) },
       { key: "Enter", label: "复制密码", unavailable: "此记录未保存密码", available: e => e.has_password, run: e => api().copy_entry_secret(e.id, "password", 30) },
@@ -1326,7 +1392,9 @@
         </div>
         <div class="quick-meta">
           <span id="quick-count" aria-live="polite"></span>
-          <span>${singleUse ? "↑ ↓ 选择 · 单击或 Enter 打开" : "单击或 ↑ ↓ 选择 · 双击或 Enter 打开"} · Esc 关闭</span>
+          <span class="quick-keys">${singleClickOpens() ? "↑ ↓ 选择 · 单击或 Enter 打开" : "单击或 ↑ ↓ 选择 · Enter 打开"} · Esc 关闭</span>
+          ${state.compactSupported ? '<button type="button" class="link-btn" id="quick-pin" aria-pressed="false">置顶小窗</button>' : ""}
+          ${origin ? '<button type="button" class="link-btn" id="quick-link">关联其他账号</button>' : ""}
           <button type="button" id="quick-detail" class="link-btn">查看详情</button>
         </div>
         <div id="quick-results" role="listbox" aria-label="账号列表"></div>
@@ -1353,6 +1421,15 @@
     let matches = [];
     let busy = false;
     let feedbackTimer;
+    let suggestion = resume;
+    const pin = $("quick-pin");
+    pin?.addEventListener("click", async () => {
+      pin.disabled = true;
+      await setCompactMode(pin.getAttribute("aria-pressed") !== "true");
+      pin.disabled = false;
+      resetFeedback();
+      input.focus();
+    });
 
     function resetFeedback() {
       clearTimeout(feedbackTimer);
@@ -1361,8 +1438,15 @@
         status.textContent = input.value ? "换个关键词或清空筛选，试试只输入账号的一部分。" : "先在主窗口新建或导入账号。";
         return;
       }
-      status.textContent = singleUse ? "复制后返回原窗口，剪贴板将在 30 秒后自动清空。" :
-        "复制后保留当前选择。粘贴账号后，可回来继续复制密码或动态码。";
+      const next = suggestion && actions.find(a => a.key === suggestion.next && a.available(matches[active]));
+      if (next && suggestion.id === matches[active].id) {
+        status.textContent = `继续登录 · ${matches[active].title} · 下一步${next.label}（${shortcutLabel(next.key)}）`;
+      } else if (returnAfterCopy()) {
+        status.textContent = continuing ? "复制后返回原窗口，60 秒内再按全局快捷键可继续登录。" :
+          "复制后返回原窗口，剪贴板将在 30 秒后自动清空。";
+      } else {
+        status.textContent = "复制后保留当前选择。粘贴账号后，可继续复制密码或动态码。";
+      }
     }
 
     function syncActions() {
@@ -1371,6 +1455,10 @@
       buttons.forEach((button, i) => {
         const available = entry && actions[i].available(entry);
         button.disabled = busy || !available;
+        const primary = available && (suggestion?.id === entry.id
+          ? suggestion.next === actions[i].key : actions[i].key === "Enter");
+        button.classList.toggle("btn-primary", Boolean(primary));
+        button.classList.toggle("btn-ghost", !primary);
         button.title = available ? "" : entry ? actions[i].unavailable : "请先选择账号";
       });
     }
@@ -1387,7 +1475,16 @@
         if (!input.isConnected || result.cancelled) return;
         if (!result.ok) throw new Error(result.error);
         rememberEntry(entry);
-        if (singleUse) {
+        const next = action.key === "U" && entry.has_password ? "Enter" :
+          ["U", "Enter"].includes(action.key) && entry.has_totp ? "T" : "";
+        suggestion = next ? { id: entry.id, next } : null;
+        if (returnAfterCopy()) {
+          if (continuing && suggestion && matches[active]?.id === entry.id) {
+            state.loginStep = {
+              ...suggestion, query: input.value, until: Date.now() + 60000,
+              timer: setTimeout(clearLoginStep, 60000),
+            };
+          }
           closeModal(action.key !== "O");
           showToast(action.key === "O" ? "已打开网站" : "已复制，30 秒后自动清空", "success");
           return;
@@ -1423,6 +1520,7 @@
         previous.setAttribute("aria-selected", "false");
       }
       active = index;
+      if (matches[active]?.id !== suggestion?.id) suggestion = null;
       const row = list.children[index];
       if (row) {
         row.classList.add("active");
@@ -1443,7 +1541,7 @@
     function render(selectedId = null) {
       const terms = searchTerms(input.value);
       matches = state.entries.filter((entry) => {
-        if (origin && !matchesSite(entry.url, origin)) return false;
+        if (origin && !matchesSite(entry, origin)) return false;
         return matchesSearch(entry, terms);
       });
       const recent = new Map(state.recentIds.map((id, i) => [id, i]));
@@ -1470,16 +1568,17 @@
         row.addEventListener("click", () => {
           if (busy) return;
           selectMatch(index);
-          if (singleUse) viewMatch();
+          if (singleClickOpens()) viewMatch();
           else input.focus({ preventScroll: true });
         });
-        if (!singleUse) row.addEventListener("dblclick", viewMatch);
+        row.addEventListener("dblclick", () => { if (!singleClickOpens()) viewMatch(); });
         list.appendChild(row);
       });
       const index = selectedId ? matches.findIndex(entry => entry.id === selectedId) : 0;
       selectMatch(Math.max(index, 0));
     }
 
+    $("quick-link")?.addEventListener("click", () => { if (!busy) openMissingSite(origin, true); });
     details.addEventListener("click", viewMatch);
     clear.addEventListener("click", () => {
       input.value = "";
@@ -1509,7 +1608,8 @@
         selectMatch((active + (ev.key === "ArrowDown" ? 1 : -1) + count) % count);
       }
     });
-    render();
+    if (resume) input.value = resume.query;
+    render(resume?.id);
     input.focus();
   }
 
@@ -1926,8 +2026,19 @@
       showToast(res.error, "error");
       return;
     }
-    if (suggestedUrl && !res.entry.url) res.entry.url = suggestedUrl;
+    if (suggestedUrl) {
+      if (!res.entry.url) res.entry.url = suggestedUrl;
+      else {
+        res.entry.origins.push(suggestedUrl);
+        focusFieldId = "field-origin";
+      }
+    }
     openEditor(res.entry, isDuplicate, focusFieldId);
+    if (suggestedUrl) {
+      state.editorSession.returnSite = suggestedUrl;
+      markEditorChanged();
+      showToast("请核对站点与账号，保存后才会关联。");
+    }
     if (isDuplicate) {
       showToast("已解密并复制当前账号内容，修改差异项后点击保存即可创建", "info");
     }
@@ -2505,6 +2616,13 @@
               </div>`
             : ""
         }
+        ${entry.origins.length ? `<div class="field-row">
+          <div class="field-meta">
+            <div class="field-label">关联登录站点</div>
+            ${entry.origins.map(origin => `<div><button type="button" class="url-inline-link open-url-trigger"
+              data-url="${escapeHtml(origin)}"><bdi>${escapeHtml(origin)}</bdi></button></div>`).join("")}
+          </div>
+        </div>` : ""}
         ${entry.login_via ? `<div class="field-row">
           <div class="field-meta">
             <div class="field-label">第三方登录</div>
@@ -2871,6 +2989,44 @@
     return adjusted;
   }
 
+  const formatUpgradeHint = "保存后此库将升级为格式 4，v0.5.2 及更早版本无法解锁。请先备份，并升级其他设备。";
+
+  function renderEditorOrigins() {
+    const { origins } = state.editorSession;
+    $("origin-count").textContent = origins.length ? "· " + origins.length : "";
+    $("origin-upgrade").textContent = state.vaultVersion < 4 && origins.length ? formatUpgradeHint : "";
+    const list = $("origin-list");
+    list.replaceChildren();
+    for (const origin of origins) {
+      const row = document.createElement("span");
+      row.className = "origin-pill";
+      row.innerHTML = `<bdi dir="ltr">${escapeHtml(origin)}</bdi>
+        <button type="button" class="link-btn" aria-label="移除 ${escapeHtml(origin)}">移除</button>`;
+      row.querySelector("button").onclick = () => {
+        origins.splice(origins.indexOf(origin), 1);
+        markEditorChanged();
+        renderEditorOrigins();
+        $("field-origin").focus();
+      };
+      list.append(row);
+    }
+  }
+
+  function addEditorOrigin() {
+    const field = $("field-origin");
+    const origin = siteOrigin(field.value.trim());
+    const editor = state.editorSession;
+    field.focus();
+    if (!origin) return showToast("请输入不含用户名、密码的 HTTPS 登录网址。", "error");
+    if (editor.origins.includes(origin) || siteOrigin($("field-url").value.trim()) === origin) {
+      return showToast("这个站点已在登录入口中。");
+    }
+    editor.origins.push(origin);
+    field.value = $("origin-preview").textContent = "";
+    markEditorChanged();
+    renderEditorOrigins();
+  }
+
   function openEditor(entry = null, isDuplicate = false, focusFieldId = "field-title") {
     state.viewRevision++;
     state.mode = "edit";
@@ -2920,6 +3076,10 @@
     $("field-expires").type = Number.isNaN(expiryDays(date)) ? "text" : "date";
     $("field-expires").value = date;
     $("field-url").value = hasSource ? entry.url || "" : "";
+    editor.origins = hasSource ? entry.origins.slice() : [];
+    $("other-sites").open = editor.origins.length > 0;
+    $("field-origin").value = $("origin-preview").textContent = "";
+    renderEditorOrigins();
     $("field-2fa").value = hasSource ? entry.two_fa_recovery || entry.totp_secret || "" : "";
     $("field-notes").value = hasSource ? entry.notes || "" : "";
     $("private-upgrade").classList.toggle("hidden", state.vaultVersion >= 3);
@@ -3012,6 +3172,11 @@
       $("field-title").focus();
       return showToast("请填写账号名称，不能只输入空格", "error");
     }
+    if ($("field-origin").value.trim()) {
+      $("other-sites").open = true;
+      $("field-origin").focus();
+      return showToast("请先点击「添加站点」确认网址，或清空待添加的网址。", "error");
+    }
     const qaRows = [];
     document.querySelectorAll("#qa-rows-container .qa-edit-row").forEach((row) => {
       const q = row.querySelector(".qa-q-input").value.trim();
@@ -3054,6 +3219,7 @@
       login_via: $("field-login-via").value.trim(),
       expires_on: $("field-expires").value,
       url: $("field-url").value.trim(),
+      origins: editor.origins.filter(origin => origin !== siteOrigin($("field-url").value.trim())),
       security_questions: qaRows,
       two_fa_recovery: $("field-2fa").value.trim(),
       notes: $("field-notes").value,
@@ -3083,6 +3249,7 @@
       if (!res.ok) {
         showToast(res.error || "保存失败", "error");
         if (res.error_field === "expires_on") $("field-expires").focus();
+        if (res.error_field === "origins") $("field-origin").focus();
         return;
       }
       const saved = res.entries.find(entry => entry.id === res.saved_id);
@@ -3092,6 +3259,10 @@
       showToast(adjusted ? verb + "，已调整筛选以显示该账号" : verb, "success", "save");
       $("account-list").querySelector(".active")?.scrollIntoView({ block: "nearest" });
       if (afterSave) afterSave();
+      else if (editor.returnSite && saved && matchesSite(saved, editor.returnSite)) {
+        rememberEntry(saved);
+        openQuickSearch(editor.returnSite);
+      }
     };
 
     await doSave();
@@ -3820,6 +3991,10 @@
     function updateSummary() {
       submit.disabled = !selected.size;
       submit.textContent = `导入选中项（${selected.size}）`;
+      if (state.vaultVersion < 4 && rows.some(r => selected.has(r.id) && r.origins.length)) {
+        $("csv-warning").textContent = formatUpgradeHint;
+        return;
+      }
       const upgrade = state.vaultVersion < 3 && rows.some(r => selected.has(r.id) && r.has_private_fields);
       $("csv-warning").textContent = upgrade
         ? "选中项包含私密内容，保存将升级密码库。请先升级其他设备，已发布的 v0.4.0 无法解锁新版库。"
@@ -3835,7 +4010,7 @@
       for (const row of visible.slice(page * pageSize, (page + 1) * pageSize)) {
         const label = document.createElement("label");
         const stateLabel = { new: "新增", duplicate: "完全重复", conflict: "疑似重复" }[row.kind];
-        const description = [row.category, row.username, row.protected_notes ? "敏感备注将加密" : "",
+        const description = [row.category, row.username, ...row.origins, row.protected_notes ? "敏感备注将加密" : "",
           row.different.length ? "差异 · " + row.different.join("、") : ""].filter(Boolean).join(" · ");
         label.innerHTML = `<input type="checkbox">
           <span class="card-main"><strong>${escapeHtml(row.title)}</strong>
@@ -4200,6 +4375,18 @@
       btn.addEventListener("click", () => showPassword(input, input.type === "password"));
     });
 
+    $("add-origin").addEventListener("click", addEditorOrigin);
+    $("field-origin").addEventListener("input", ev => {
+      const value = ev.target.value.trim();
+      const site = siteOrigin(value);
+      $("origin-preview").textContent = !value ? "" : site ? "将关联 " + site : "请粘贴完整的 HTTPS 网址。";
+    });
+    $("field-origin").addEventListener("keydown", ev => {
+      if (ev.key === "Enter" && !ev.isComposing) {
+        ev.preventDefault();
+        addEditorOrigin();
+      }
+    });
     $("cancel-site").addEventListener("click", () => {
       clearPendingSite();
       $("unlock-password").focus();

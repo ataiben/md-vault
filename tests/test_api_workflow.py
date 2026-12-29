@@ -22,7 +22,7 @@ def test_window_close_preference_is_independent_of_shortcuts(tmp_path: Path):
     assert not api.run_in_background()["ok"]  # no native window
     assert api.set_close_action("background")["ok"]
     assert not api.get_status()["global_search_enabled"]
-    api._storage.set_quick_search_shortcut("Shift+P", True)
+    api._storage.set_quick_search_shortcut("Shift+P", True, True)
     api._storage.stop_watching()
 
     reopened = VaultApi(tmp_path)
@@ -30,6 +30,7 @@ def test_window_close_preference_is_independent_of_shortcuts(tmp_path: Path):
         assert reopened.get_status()["close_action"] == "background"
         assert reopened.set_close_action("quit")["ok"]
         assert reopened.get_status()["global_search_enabled"]
+        assert reopened.get_status()["continuous_login"]
         assert reopened.get_status()["quick_search_shortcut"] == "Shift+P"
         for invalid in ("hide", "exit", "", None, True, []):
             assert not reopened.set_close_action(invalid)["ok"]

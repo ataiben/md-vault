@@ -41,6 +41,12 @@ def valid_origin(origin: object) -> bool:
         return False
 
 
+def validate_origins(values: object) -> list[str]:
+    if not isinstance(values, list) or not all(valid_origin(value) for value in values):
+        raise ValueError("关联站点必须是准确的 HTTPS 来源，例如 https://login.example.com")
+    return list(dict.fromkeys(values))
+
+
 def forward(root: Path, caller: str, origin: Optional[str]) -> str:
     """Only send bytes over a local named pipe / Unix socket. Never unpickle IPC data."""
     try:

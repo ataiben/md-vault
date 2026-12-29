@@ -48,3 +48,4 @@ jobs:
           python -m pip install "pywebview>=5.0"
           python -m pytest -q tests/desktop_tray.py
           python -m pytest -q tests/desktop_smoke.py
+          python -m pytest -q tests/desktop_journeys.py

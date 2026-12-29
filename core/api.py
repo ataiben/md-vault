@@ -18,9 +18,10 @@ from uuid import uuid4
 import yaml
 
 from core import desktop, global_search, quick_unlock
-from core.browser_bridge import local_root
+from core.browser_bridge import local_root, validate_origins
 from core.browser_settings import BrowserLink
 from core.crypto import (
+    ACCOUNT_VERIFIER,
     PRIVATE_VERIFIER,
     VALID_VERIFIERS,
     VERIFIER_AAD,
@@ -51,7 +52,7 @@ from core.markdown_codec import (
     loads_vault,
     redact_entry_for_list,
     seal_document_entries,
-    upgrade_private_header,
+    upgrade_header,
 )
 from core.merge import ConflictMode, FieldConflict, merge_entries
 from core.models import (
@@ -352,6 +353,9 @@ class VaultApi:
                 merged_saved_tags[cat_k] = bucket
 
         merged_header = local.header.model_copy(deep=True)
+        if remote.header.vault_version > merged_header.vault_version:
+            merged_header.vault_version = remote.header.vault_version
+            merged_header.verifier = remote.header.verifier
         if (
             remote.header.vault_name != base.header.vault_name
             and local.header.vault_name == base.header.vault_name
@@ -365,7 +369,7 @@ class VaultApi:
             categories=merged_cats,
             entries=merged_entries,
         )
-        upgrade_private_header(merged, crypto)
+        upgrade_header(merged, crypto)
         return merged
 
     @staticmethod
@@ -426,7 +430,7 @@ class VaultApi:
         if candidate_doc.header.verifier and not is_v2_encrypted_token(candidate_doc.header.verifier):
             candidate_doc.header.verifier = self._crypto.encrypt_value(VERIFIER_PLAINTEXT, aad=VERIFIER_AAD)
             candidate_doc.header.vault_version = max(candidate_doc.header.vault_version, 2)
-        upgrade_private_header(candidate_doc, self._crypto)
+        upgrade_header(candidate_doc, self._crypto)
         candidate_doc.header.updated_at = now_timestamp()
         self._storage.write_markdown(
             dumps_vault(candidate_doc), expected_revision=revision, sealed_backup=backup
@@ -492,6 +496,7 @@ class VaultApi:
                 "quick_search_shortcut": self._storage.quick_search_shortcut,
                 "close_action": self._storage.close_action,
                 "global_search_enabled": self._storage.global_search_enabled,
+                "continuous_login": self._storage.continuous_login,
                 "global_search_supported": sys.platform in ("win32", "darwin"),
                 "is_unlocked": bool(self._crypto and self._crypto.is_unlocked),
                 "app_version": __version__,
@@ -504,7 +509,7 @@ class VaultApi:
             }
 
     def set_quick_search_shortcut(
-        self, shortcut: str, global_enabled: Optional[bool] = None
+        self, shortcut: str, global_enabled: Optional[bool] = None, continuous: Optional[bool] = None
     ) -> Dict[str, Any]:
         # Ctrl / Command is implied on each platform.
         if not isinstance(shortcut, str) or not re.fullmatch(r"(Shift[+])?[A-Z0-9]", shortcut):
@@ -519,6 +524,7 @@ class VaultApi:
         with self._lock:
             saved = self._storage.global_search_enabled
             enabled = saved if global_enabled is None else global_enabled
+            follow = self._storage.continuous_login if continuous is None else bool(continuous)
             new_registration = None
             if enabled and self._global_search is None:
                 if self._window is None:
@@ -528,8 +534,9 @@ class VaultApi:
                 except OSError as exc:
                     return {"ok": False, "error": f"无法开启全局快捷键。{exc}"}
             try:
-                if enabled != saved or shortcut != self._storage.quick_search_shortcut:
-                    self._storage.set_quick_search_shortcut(shortcut, enabled)
+                if (enabled != saved or shortcut != self._storage.quick_search_shortcut
+                        or follow != self._storage.continuous_login):
+                    self._storage.set_quick_search_shortcut(shortcut, enabled, follow)
             except OSError as exc:
                 if new_registration:
                     new_registration.close()
@@ -540,6 +547,17 @@ class VaultApi:
                 self._global_search.close()
                 self._global_search = None
             return {"ok": True}
+
+    def set_login_window(self, compact: bool) -> Dict[str, Any]:
+        if not self._window_controls:
+            return {"ok": False, "error": "当前系统不支持置顶小窗"}
+        if compact and self._doc is None:
+            return {"ok": False, "error": "密码库已锁定"}
+        try:
+            self._window_controls.compact(compact)
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": f"无法切换窗口大小：{exc}"}
 
     def finish_global_search(self, return_focus: bool) -> None:
         if self._global_search:
@@ -1228,6 +1246,10 @@ class VaultApi:
             )
 
             previous = candidate_doc.entries[existing_idx] if existing_idx is not None else None
+            try:
+                plain_entry.origins = validate_origins(payload.get("origins", previous.origins if previous else []))
+            except ValueError as exc:
+                return {"ok": False, "error_field": "origins", "error": str(exc)}
             if previous and previous.totp_secret and not plain_entry.totp_secret:
                 # The editor presents a single box. A note edit must not move an existing TOTP
                 # seed into a second field and conflict with an unrelated external update.
@@ -1567,7 +1589,9 @@ class VaultApi:
             next_doc = source_doc.model_copy(deep=True)
             next_doc.header.salt = new_salt
             next_doc.header.verifier = (
-                new_engine.encrypt_value(PRIVATE_VERIFIER, aad=VERIFIER_AAD)
+                new_engine.encrypt_value(
+                    ACCOUNT_VERIFIER if source_doc.header.vault_version >= 4 else PRIVATE_VERIFIER, aad=VERIFIER_AAD
+                )
                 if source_doc.header.vault_version >= 3 else new_verifier
             )
             next_doc.header.updated_at = now_timestamp()

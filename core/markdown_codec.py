@@ -5,7 +5,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
+from core.browser_bridge import validate_origins
 from core.crypto import (
+    ACCOUNT_VERIFIER,
     PRIVATE_VERIFIER,
     VERIFIER_AAD,
     VERIFIER_PLAINTEXT,
@@ -107,12 +109,18 @@ def _anchor_slug(category: str) -> str:
     return re.sub(r"\s+", "-", slug)
 
 
-def upgrade_private_header(doc: VaultDocument, crypto: CryptoEngine) -> bool:
-    """Only opt into format 3 when a private field is actually stored."""
-    if doc.header.vault_version >= 3 or not any(e.private_fields for e in doc.entries):
+def upgrade_header(doc: VaultDocument, crypto: CryptoEngine) -> bool:
+    """A distinct verifier keeps incompatible clients from rewriting new fields."""
+    if any(e.origins for e in doc.entries):
+        version, marker = 4, ACCOUNT_VERIFIER
+    elif any(e.private_fields for e in doc.entries):
+        version, marker = 3, PRIVATE_VERIFIER
+    else:
         return False
-    doc.header.verifier = crypto.encrypt_value(PRIVATE_VERIFIER, aad=VERIFIER_AAD)
-    doc.header.vault_version = 3
+    if doc.header.vault_version >= version:
+        return False
+    doc.header.verifier = crypto.encrypt_value(marker, aad=VERIFIER_AAD)
+    doc.header.vault_version = version
     return True
 
 
@@ -197,7 +205,7 @@ def seal_document_entries(
         doc.header.vault_version = max(doc.header.vault_version, 2)
         modified = True
 
-    return upgrade_private_header(doc, crypto) or modified
+    return upgrade_header(doc, crypto) or modified
 
 
 def decrypt_entry_for_view(entry: AccountEntry, crypto: CryptoEngine) -> AccountEntry:
@@ -260,6 +268,7 @@ def redact_entry_for_list(
         "login_via": entry.login_via,
         "expires_on": entry.expires_on,
         "url": entry.url,
+        "origins": list(entry.origins),
         "security_questions": [
             {
                 "question": qa.question,
@@ -431,6 +440,12 @@ def dumps_vault(doc: VaultDocument) -> str:
                 lines.append(f"- **更新日期**: {entry.updated_at or now_timestamp()}")
                 lines.append("")
 
+                if entry.origins:
+                    lines.append("#### MD-Vault · 账号管理")
+                    for origin in validate_origins(entry.origins):
+                        lines.append(f"- **关联站点**: {_wrap_inline_code(origin)}")
+                    lines.append("")
+
                 has_security = (
                     bool(entry.security_questions)
                     or bool(entry.totp_secret.strip())
@@ -512,6 +527,8 @@ def loads_vault(markdown_text: str) -> VaultDocument:
                     saved_tags=parsed_saved_tags,
                     updated_at=str(loaded.get("updated_at", now_timestamp())),
                 )
+            if header.vault_version > 4:
+                raise ValueError("此密码库使用更新的格式，请先升级 MD-Vault")
             body = text[end_fm + 5 :]
 
     categories: List[str] = []
@@ -611,6 +628,8 @@ def loads_vault(markdown_text: str) -> VaultDocument:
                 or "TOTP" in sub_title.upper()
             ):
                 current_sub = "security"
+            elif line == "#### MD-Vault · 账号管理":
+                current_sub = "management"
             elif line == QUOTED_NOTES:
                 current_sub = "quoted_notes"
             elif "备注" in sub_title or "说明" in sub_title:
@@ -640,7 +659,12 @@ def loads_vault(markdown_text: str) -> VaultDocument:
             key = kv_match.group(1).strip()
             raw_val = kv_match.group(2).strip()
 
-            if current_sub == "security":
+            if current_sub == "management":
+                if key == "关联站点":
+                    current_entry.origins.extend(validate_origins([_strip_single_backticks(raw_val)]))
+                else:
+                    raise ValueError(f"未知的账号管理字段：{key}，请检查文件或升级客户端")
+            elif current_sub == "security":
                 if key.startswith(PRIVATE_LABEL):
                     name = key[len(PRIVATE_LABEL):]
                     if name in current_entry.private_fields:

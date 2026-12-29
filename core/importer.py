@@ -7,6 +7,7 @@ import re
 from typing import Any, Dict, Iterable, List, Set, Tuple
 from urllib.parse import urlparse
 
+from core.browser_bridge import validate_origins
 from core.health import parse_password_date, scan_plaintext_notes_risks
 from core.history import FIELD_LABELS, changed_fields
 from core.markdown_codec import validate_custom_fields
@@ -31,6 +32,7 @@ CSV_EXPORT_COLUMNS = [
     "favorite",
     "two_fa_recovery",
     "notes",
+    "md_vault_origins",
     "md_vault_custom_fields",
     "md_vault_security_questions",
     "md_vault_private_fields",
@@ -95,7 +97,7 @@ def _row_key(entry: AccountEntry) -> tuple:
     # Preserve different recovery codes and notes even if the basic login is identical.
     return (entry.title, entry.platform, entry.username, entry.password, entry.url, entry.category,
             entry.phone, entry.recovery_email, entry.login_via, entry.expires_on,
-            tuple(entry.tags), entry.favorite, entry.notes, entry.password_changed_at,
+            tuple(entry.tags), tuple(entry.origins), entry.favorite, entry.notes, entry.password_changed_at,
             entry.totp_secret, entry.two_fa_recovery, tuple(sorted(entry.private_fields.items())),
             tuple(sorted(entry.custom_fields.items())), tuple((q.question, q.answer) for q in entry.security_questions))
 
@@ -275,6 +277,7 @@ def parse_imported_csv(
 
         try:
             expires_on = validate_expiry_date(_pick_col(row_lower, ("expires_on", "凭据到期日", "到期日期")))
+            origins = validate_origins(json.loads(row_lower.get("md_vault_origins") or "[]"))
         except ValueError as exc:
             raise ValueError(f"CSV 第 {reader.line_num} 行的{exc}") from exc
         changed = _pick_col(row_lower, ("password_changed_at", "密码变更时间"))
@@ -288,7 +291,7 @@ def parse_imported_csv(
             phone=_pick_col(row_lower, ("phone", "绑定手机", "手机号")),
             recovery_email=_pick_col(row_lower, ("recovery_email", "辅助邮箱")),
             login_via=_pick_col(row_lower, ("login_via", "第三方登录")),
-            expires_on=expires_on,
+            expires_on=expires_on, origins=origins,
             password_changed_at=(changed or None) if password else None,
             updated_at=_pick_col(row_lower, ("updated_at", "更新日期")) or now_timestamp(),
         )
@@ -303,6 +306,7 @@ def parse_imported_csv(
             "id": entry.id, "line": reader.line_num, "title": title, "username": username,
             "category": category, "kind": kind, "protected_notes": protect_notes,
             "has_private_fields": bool(private_fields),
+            "origins": origins,
             "different": [FIELD_LABELS[k] for k in changed_fields(existing, entry)] if kind == "conflict" else [],
         })
         if kind == "duplicate":
@@ -348,6 +352,7 @@ def export_entries_to_csv(plain_entries: Iterable[AccountEntry]) -> str:
                 "password": ent.password,
                 "totp_secret": ent.totp_secret,
                 "url": ent.url,
+                "md_vault_origins": json.dumps(ent.origins) if ent.origins else "",
                 "phone": ent.phone,
                 "recovery_email": ent.recovery_email,
                 "login_via": ent.login_via,

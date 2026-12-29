@@ -1412,6 +1412,21 @@ dialog.modal-card {
 }
 dialog.modal-card:not([open]) { display: none; }
 dialog.modal-card::backdrop { background: rgba(0, 0, 0, .56); }
+.other-sites {
+  padding: 10px 12px;
+  margin: 0 0 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  font-size: 13px;
+}
+.other-sites summary { cursor: pointer; color: var(--text-secondary); }
+.other-sites .browser-row { margin: 8px 0; }
+.other-sites #origin-list { display: flex; gap: 6px; flex-wrap: wrap; }
+.origin-pill { display: inline-flex; gap: 6px; color: var(--accent); background: var(--accent-soft); padding: 4px 8px; border-radius: 6px; }
+.origin-pill bdi { overflow-wrap: anywhere; }
+#origin-upgrade:not(:empty) { color: var(--warning); }
+#site-account-filter { margin: 8px 0; }
+.other-sites .browser-row input { flex: 1; min-width: 160px; }
 #pending-site {
   display: flex;
   gap: 12px;
@@ -1655,6 +1670,29 @@ button:disabled { opacity: .5; cursor: default; }
 }
 #quick-count { font-weight: 600; color: var(--text-primary); }
 #quick-detail { margin-left: auto; }
+.quick-meta { flex-wrap: wrap; }
+#quick-pin[aria-pressed="true"] { font-weight: 600; }
+.login-mini #app-workspace { visibility: hidden; }
+.login-mini #modal-overlay { padding: 0; background: var(--bg-surface); }
+.login-mini #modal-card {
+  width: 100vw;
+  max-width: none;
+  height: 100vh;
+  max-height: none;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+.login-mini .modal-header { padding: 8px 14px; }
+.login-mini .modal-body { flex: 1; padding: 10px 14px; }
+.login-mini #quick-results { max-height: none; flex: 1; }
+.login-mini .quick-keys, .login-mini .quick-action kbd { display: none; }
+.login-mini #site-origin { margin-bottom: 8px; padding: 6px 8px; font-size: 13px; }
+.login-mini .modal-footer { gap: 6px; padding: 10px; }
+.login-mini .quick-action { font-size: 12px; padding: 5px 6px; }
+.login-mini .quick-meta { gap: 8px; margin: 6px 0; }
+.login-mini #quick-status { margin-top: 6px; overflow-wrap: anywhere; }
+.login-mini dialog.modal-card { max-width: 94vw; }
 #quick-status { margin-top: 12px; }
 #quick-status.copied { color: var(--success); }
 #quick-status.failed { color: var(--danger); }

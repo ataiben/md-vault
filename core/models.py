@@ -64,6 +64,7 @@ class AccountEntry(BaseModel):
     login_via: str = ""
     expires_on: str = ""
     url: str = ""
+    origins: List[str] = Field(default_factory=list)
     security_questions: List[SecurityQA] = Field(default_factory=list)
     totp_secret: str = ""
     two_fa_recovery: str = ""
