@@ -181,7 +181,7 @@ def test_desktop_workflow(tmp_path: Path):
     })["ok"]
     api.lock_vault()
     page = Path(__file__).resolve().parents[1] / "ui" / "index.html"
-    window = webview.create_window("Desktop test", str(page), js_api=api, hidden=True, width=940, height=600)
+    window = webview.create_window("Desktop test", page.as_uri(), js_api=api, hidden=True, width=940, height=600)
     api._bind_window(window)
     outcome = Future()
 

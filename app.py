@@ -187,7 +187,8 @@ def _run_window(resource_root: Path, data_root: Path, instance=None) -> None:
 
     window = webview.create_window(
         title="MD-Vault · 本地账号密码管家",
-        url=str(ui_entry),
+        # The static UI has no HTTP dependencies. Let WebView load the bundled files directly.
+        url=ui_entry.as_uri(),
         js_api=vault_api,
         width=1220,
         height=780,

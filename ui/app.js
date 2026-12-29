@@ -5086,7 +5086,7 @@
     if ($("btn-new-entry")) $("btn-new-entry").title = "快捷键 ⌘N";
     if ($("btn-lock-vault")) $("btn-lock-vault").title = "立即锁定密码库 (⌘L)";
     if ($("search-input")) {
-      $("search-input").placeholder = "搜索标题、账号、平台、标签、手机、备注... (⌘F)";
+      $("search-input").placeholder = "搜索账号、别名或拼音 (⌘F)";
     }
   }
 

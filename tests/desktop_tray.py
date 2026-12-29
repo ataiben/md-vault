@@ -28,7 +28,7 @@ def test_close_to_tray_and_hotkey(tmp_path: Path):
     # non-activating windows do not reproduce foreground restoration on Windows.
     local = not os.getenv("GITHUB_ACTIONS")
     window = webview.create_window(
-        "Tray test", str(page), js_api=api, hidden=local, focus=not local,
+        "Tray test", page.as_uri(), js_api=api, hidden=local, focus=not local,
         x=-16000 if local else None, y=-16000 if local else None,
     )
     native_closes = []

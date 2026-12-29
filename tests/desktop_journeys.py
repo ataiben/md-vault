@@ -185,7 +185,7 @@ def test_user_journeys(tmp_path):
     api._get_clipboard_text = lambda: clipboard[-1]
     page = Path(__file__).resolve().parents[1] / "ui" / "index.html"
     # WebKit needs a window on a real screen to apply floating window bounds.
-    window = webview.create_window("Journey", str(page), js_api=api, hidden=sys.platform != "darwin",
+    window = webview.create_window("Journey", page.as_uri(), js_api=api, hidden=sys.platform != "darwin",
                                    focus=sys.platform == "darwin", width=940, height=600, min_size=(940, 600))
     api._bind_window(window)
     result = Future()
@@ -215,8 +215,13 @@ def test_user_journeys(tmp_path):
                         view = window.gui.BrowserView.instances[window.uid].webview
                         return (view.isLoading(), view.estimatedProgress(), bool(view.URL()),
                                 window.events.before_load.is_set())
-                    raise AssertionError(f"WebKit did not load the UI (loading, progress, URL, bridge): "
-                                         f"{on_mac_main_thread(webkit_state)}")
+                    first = on_mac_main_thread(webkit_state)
+                    # Preserve the failed deadline and distinguish a slow first launch from a stalled renderer.
+                    start = time.monotonic()
+                    late = window.events.loaded.wait(30)
+                    elapsed = round(time.monotonic() - start, 1)
+                    raise AssertionError(f"WebKit startup timed out (loading, progress, URL, bridge) {first}; "
+                                         f"after {elapsed}s loaded={late}, {on_mac_main_thread(webkit_state)}")
             else:
                 assert window.events.loaded.wait(15)
             js("window.el=id=>document.getElementById(id);void 0")
